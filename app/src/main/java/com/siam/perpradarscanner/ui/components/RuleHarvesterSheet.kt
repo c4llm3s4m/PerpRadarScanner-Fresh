@@ -4,11 +4,14 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -61,6 +64,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +72,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -75,8 +82,10 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.BooleanCondition
 import com.siam.perpradarscanner.data.rule.BooleanOp
@@ -95,6 +104,7 @@ import com.siam.perpradarscanner.data.rule.RuleAction
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleCondition
+import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
@@ -141,6 +151,7 @@ fun RuleHarvesterSheet(
     onDeleteRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onExportCsv: () -> String,
+    onExportOutcomeCsv: (String) -> String? = { null },
     onClosePosition: (String) -> Unit,
     onResetPaperAccount: () -> Unit,
     onCompilePrompt: (String) -> Unit,
@@ -312,6 +323,7 @@ fun RuleHarvesterSheet(
 
                 RuleHarvesterTab.EVENTS -> EventsTabContent(
                     events = recordedEvents,
+                    trackedOutcomes = trackedOutcomes,
                     expandedEventIds = expandedEventIds,
                     onToggleExpand = { id ->
                         val current = expandedEventIds[id] ?: false
@@ -322,7 +334,9 @@ fun RuleHarvesterSheet(
 
                 RuleHarvesterTab.OUTCOMES -> OutcomesTabContent(
                     outcomes = trackedOutcomes,
+                    recordedEvents = recordedEvents,
                     onExportCsv = onExportCsv,
+                    onExportOutcomeCsv = onExportOutcomeCsv,
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
@@ -882,6 +896,7 @@ private fun RuleCard(
 @Composable
 private fun EventsTabContent(
     events: List<RecordedRuleEvent>,
+    trackedOutcomes: List<TrackedOutcomeEvent>,
     expandedEventIds: Map<String, Boolean>,
     onToggleExpand: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -902,6 +917,16 @@ private fun EventsTabContent(
     ) {
         items(visibleEvents, key = { it.id }) { event ->
             val expanded = expandedEventIds[event.id] == true
+            val prePoints = remember(event.id, event.historyPoints) {
+                event.historyPoints
+                    .distinctBy { it.timestampMs }
+                    .sortedBy { it.timestampMs }
+            }
+            val postPoints = remember(event.id, event.postTriggerPoints, trackedOutcomes) {
+                RuleEventRecorder.resolveEventPostTriggerPoints(event, trackedOutcomes)
+            }
+            val allPoints = prePoints + postPoints
+            val triggerIdx = (prePoints.size - 1).coerceAtLeast(0)
             Surface(
                 color = CardBackground,
                 shape = RoundedCornerShape(10.dp),
@@ -950,8 +975,13 @@ private fun EventsTabContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
+                            val countBadge = if (postPoints.isNotEmpty()) {
+                                "${prePoints.size}+${postPoints.size}b"
+                            } else {
+                                "${prePoints.size}b"
+                            }
                             Text(
-                                text = "${event.historyPoints.size}b",
+                                text = countBadge,
                                 style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                                 color = MutedText
                             )
@@ -987,7 +1017,38 @@ private fun EventsTabContent(
                     }
 
                     AnimatedVisibility(visible = expanded) {
-                        EventTrajectoryTable(points = event.historyPoints)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            HorizontalDivider(color = ElevatedBorder)
+                            val firstLabel = if (prePoints.size <= 1) "t0" else "t-${prePoints.lastIndex}"
+                            val lastLabel = if (postPoints.isNotEmpty()) "t+${postPoints.size}" else "t0"
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SheetSummaryPill(
+                                    text = "WINDOW $firstLabel..$lastLabel • ${allPoints.size} SCANS",
+                                    accent = AccentBlue
+                                )
+                                SheetSummaryPill(
+                                    text = "PRE ${prePoints.size}",
+                                    accent = CyanAbsorption
+                                )
+                                if (postPoints.isNotEmpty()) {
+                                    SheetSummaryPill(
+                                        text = "POST +${postPoints.size}",
+                                        accent = AccentBlue
+                                    )
+                                }
+                            }
+                            EventTrajectoryTable(
+                                points = allPoints,
+                                triggerIndex = triggerIdx
+                            )
+                        }
                     }
                 }
             }
@@ -995,8 +1056,13 @@ private fun EventsTabContent(
     }
 }
 
+private val TrajectoryMinTotalWidth = (52 + 68 + 86 + 126 + 52 + 48 + 46 + 54 + 52 + 66 + 58 + 68 + 3 + 16).dp
+
 @Composable
-private fun EventTrajectoryTable(points: List<RecordedScanPoint>) {
+private fun EventTrajectoryTable(
+    points: List<RecordedScanPoint>,
+    triggerIndex: Int = points.lastIndex
+) {
     if (points.isEmpty()) {
         Text(
             text = "No scan points captured.",
@@ -1007,115 +1073,213 @@ private fun EventTrajectoryTable(points: List<RecordedScanPoint>) {
     }
 
     val scrollState = rememberScrollState()
+    val resolvedTriggerIdx = triggerIndex.coerceIn(0, points.lastIndex)
+
     Surface(
         color = DebugPanelBg,
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, ElevatedBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(scrollState)
-                .padding(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            // Header
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TrajectoryCell("Scan", 44.dp, GrayText, FontWeight.Bold, TextAlign.Start)
-                TrajectoryCell("Price", 82.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Struct", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Tact", 48.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Inv", 46.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Crowd", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Trade", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("OI Δ%", 64.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Effort", 56.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("24h Δ%", 66.dp, GrayText, FontWeight.Bold, TextAlign.End)
-            }
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val tableWidth = if (maxWidth > TrajectoryMinTotalWidth) maxWidth else TrajectoryMinTotalWidth
+            Column(
+                modifier = Modifier
+                    .horizontalScroll(scrollState)
+                    .width(tableWidth)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                // Header (retains Effort column alongside Time and Stage)
+                Row(
+                    modifier = Modifier.padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Spacer(modifier = Modifier.width(3.dp))
+                    TrajectoryCell("Scan", 52.dp, GrayText, FontWeight.Bold, TextAlign.Start)
+                    TrajectoryCell("Time", 68.dp, GrayText, FontWeight.Bold, TextAlign.Start)
+                    TrajectoryCell("Price", 86.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("Stage", 126.dp, GrayText, FontWeight.Bold, TextAlign.Start)
+                    TrajectoryCell("Struct", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("Tact", 48.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("Inv", 46.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("Crowd", 54.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("Trade", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("OI Δ%", 66.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("Effort", 58.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                    TrajectoryCell("24h Δ%", 68.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                }
 
-            HorizontalDivider(color = ElevatedBorder)
+                HorizontalDivider(
+                    color = ElevatedBorder,
+                    modifier = Modifier.padding(vertical = 2.dp)
+                )
 
-            val lastIdx = points.lastIndex
-            points.forEachIndexed { idx, pt ->
-                val relOffset = lastIdx - idx
-                val scanLabel = if (relOffset == 0) "t0" else "t-$relOffset"
-                val isTrigger = relOffset == 0
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    TrajectoryCell(
-                        text = scanLabel,
-                        width = 44.dp,
-                        color = if (isTrigger) CyanAbsorption else GrayText,
-                        fontWeight = if (isTrigger) FontWeight.Bold else FontWeight.Medium,
-                        align = TextAlign.Start
-                    )
-                    TrajectoryCell(
-                        text = TelemetryFormat.price(pt.livePrice),
-                        width = 82.dp,
-                        color = LightText,
-                        fontWeight = if (isTrigger) FontWeight.SemiBold else FontWeight.Normal,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = "${pt.struct}",
-                        width = 52.dp,
-                        color = TelemetryFormat.directionScoreColor(pt.struct),
-                        fontWeight = FontWeight.SemiBold,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = "${pt.tact}",
-                        width = 48.dp,
-                        color = TelemetryFormat.directionScoreColor(pt.tact),
-                        fontWeight = FontWeight.SemiBold,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = "${pt.inv}",
-                        width = 46.dp,
-                        color = LightText,
-                        fontWeight = FontWeight.Normal,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = "${pt.crowd}",
-                        width = 52.dp,
-                        color = TelemetryFormat.crowdingColor(pt.crowd),
-                        fontWeight = FontWeight.SemiBold,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = "${pt.trade}",
-                        width = 52.dp,
-                        color = if (pt.trade >= 70) GreenPositive else LightText,
-                        fontWeight = FontWeight.SemiBold,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = TelemetryFormat.signedPct(pt.oiDeltaPct, 2),
-                        width = 64.dp,
-                        color = if (pt.oiDeltaPct >= 0.0) GreenPositive else CoralNegative,
-                        fontWeight = FontWeight.Normal,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = TelemetryFormat.effort(pt.effortRatio),
-                        width = 56.dp,
-                        color = if (pt.effortRatio >= 1.25) CyanAbsorption else LightText,
-                        fontWeight = FontWeight.Normal,
-                        align = TextAlign.End
-                    )
-                    TrajectoryCell(
-                        text = TelemetryFormat.signedPct(pt.change24hPct, 2),
-                        width = 66.dp,
-                        color = if (pt.change24hPct >= 0.0) GreenPositive else CoralNegative,
-                        fontWeight = FontWeight.Normal,
-                        align = TextAlign.End
-                    )
+                points.forEachIndexed { idx, pt ->
+                    key("${idx}_${pt.timestampMs}") {
+                        if (idx == resolvedTriggerIdx && resolvedTriggerIdx > 0) {
+                            HorizontalDivider(
+                                color = CyanAbsorption.copy(alpha = 0.25f),
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                        } else if (idx == resolvedTriggerIdx + 1 && resolvedTriggerIdx < points.lastIndex) {
+                            HorizontalDivider(
+                                color = AccentBlue.copy(alpha = 0.25f),
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                        }
+
+                        val relOffset = idx - resolvedTriggerIdx
+                        val scanLabel = when {
+                            relOffset == 0 -> "t0"
+                            relOffset < 0 -> "t$relOffset"
+                            else -> "t+$relOffset"
+                        }
+                        val isTrigger = relOffset == 0
+                        val isPost = relOffset > 0
+                        val rowShape = RoundedCornerShape(6.dp)
+                        val rowBgModifier = when {
+                            isTrigger -> Modifier
+                                .background(CyanAbsorption.copy(alpha = 0.12f), rowShape)
+                                .border(0.5.dp, CyanAbsorption.copy(alpha = 0.4f), rowShape)
+                            isPost -> Modifier
+                                .background(AccentBlue.copy(alpha = 0.06f), rowShape)
+                            idx % 2 == 1 -> Modifier
+                                .background(CardBackground.copy(alpha = 0.35f), rowShape)
+                            else -> Modifier
+                        }
+                        val barColor = when {
+                            isTrigger -> CyanAbsorption
+                            isPost -> AccentBlue.copy(alpha = 0.35f)
+                            else -> Color.Transparent
+                        }
+                        val (compactStage, stageColor) = formatCompactStage(pt.confirmedStage, pt.bearSubStage)
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .then(rowBgModifier)
+                                .drawBehind {
+                                    if (barColor.alpha > 0f) {
+                                        drawRect(color = barColor, size = Size(3.dp.toPx(), size.height))
+                                    }
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Spacer(modifier = Modifier.width(3.dp))
+                            TrajectoryCell(
+                                text = scanLabel,
+                                width = 52.dp,
+                                color = when {
+                                    isTrigger -> CyanAbsorption
+                                    isPost -> AccentBlue
+                                    else -> GrayText
+                                },
+                                fontWeight = if (isTrigger) FontWeight.Bold else FontWeight.Medium,
+                                align = TextAlign.Start
+                            )
+                            TrajectoryCell(
+                                text = TelemetryFormat.timeHms(pt.timestampMs),
+                                width = 68.dp,
+                                color = if (isTrigger) LightText else GrayText,
+                                fontWeight = if (isTrigger) FontWeight.Medium else FontWeight.Normal,
+                                align = TextAlign.Start
+                            )
+                            TrajectoryCell(
+                                text = TelemetryFormat.price(pt.livePrice),
+                                width = 86.dp,
+                                color = LightText,
+                                fontWeight = if (isTrigger) FontWeight.SemiBold else FontWeight.Normal,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = compactStage,
+                                width = 126.dp,
+                                color = stageColor,
+                                fontWeight = if (isTrigger) FontWeight.SemiBold else FontWeight.Medium,
+                                align = TextAlign.Start
+                            )
+                            TrajectoryCell(
+                                text = "${pt.struct}",
+                                width = 52.dp,
+                                color = TelemetryFormat.directionScoreColor(pt.struct),
+                                fontWeight = FontWeight.SemiBold,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = "${pt.tact}",
+                                width = 48.dp,
+                                color = TelemetryFormat.directionScoreColor(pt.tact),
+                                fontWeight = FontWeight.SemiBold,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = "${pt.inv}",
+                                width = 46.dp,
+                                color = LightText,
+                                fontWeight = FontWeight.Normal,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = "${pt.crowd}",
+                                width = 54.dp,
+                                color = TelemetryFormat.crowdingColor(pt.crowd),
+                                fontWeight = FontWeight.SemiBold,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = "${pt.trade}",
+                                width = 52.dp,
+                                color = if (pt.trade >= 70) GreenPositive else LightText,
+                                fontWeight = FontWeight.SemiBold,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = TelemetryFormat.signedPct(pt.oiDeltaPct, 2),
+                                width = 66.dp,
+                                color = if (pt.oiDeltaPct >= 0.0) GreenPositive else CoralNegative,
+                                fontWeight = FontWeight.Normal,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = TelemetryFormat.effort(pt.effortRatio),
+                                width = 58.dp,
+                                color = if (pt.effortRatio >= 1.25) CyanAbsorption else LightText,
+                                fontWeight = FontWeight.Normal,
+                                align = TextAlign.End
+                            )
+                            TrajectoryCell(
+                                text = TelemetryFormat.signedPct(pt.change24hPct, 2),
+                                width = 68.dp,
+                                color = if (pt.change24hPct >= 0.0) GreenPositive else CoralNegative,
+                                fontWeight = FontWeight.Normal,
+                                align = TextAlign.End
+                            )
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+private fun formatCompactStage(confirmedStage: String, bearSubStage: String): Pair<String, Color> {
+    val bearSub = BearSubStage.entries.firstOrNull { it.name == bearSubStage } ?: BearSubStage.NONE
+    val label = when (confirmedStage) {
+        "EARLY / ESTABLISHED BEAR" -> when (bearSub) {
+            BearSubStage.EARLY_BEAR -> "EARLY BEAR"
+            BearSubStage.ESTABLISHED_BEAR -> "ESTAB BEAR"
+            BearSubStage.NONE -> "EARLY/EST BEAR"
+        }
+        "LATE-STAGE BEAR / SQUEEZE RISK" -> "LATE BEAR/SQZ"
+        "LATE-STAGE BULL" -> "LATE BULL"
+        "ESTABLISHED BULL" -> "ESTAB BULL"
+        "RANGEBOUND / ROTATION" -> "ROTATION"
+        "BULL EXHAUSTION" -> "BULL EXHAUST"
+        else -> confirmedStage
+    }
+    return label to TelemetryFormat.stageColor(confirmedStage, bearSub)
 }
 
 @Composable
@@ -1133,9 +1297,10 @@ private fun TrajectoryCell(
         fontWeight = fontWeight,
         textAlign = align,
         maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .width(width)
-            .padding(horizontal = 3.dp, vertical = 2.dp)
+            .padding(horizontal = 4.dp, vertical = 4.dp)
     )
 }
 
@@ -1143,7 +1308,9 @@ private fun TrajectoryCell(
 @Composable
 private fun OutcomesTabContent(
     outcomes: List<TrackedOutcomeEvent>,
+    recordedEvents: List<RecordedRuleEvent>,
     onExportCsv: () -> String,
+    onExportOutcomeCsv: (String) -> String?,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1310,7 +1477,11 @@ private fun OutcomesTabContent(
                 contentPadding = PaddingValues(bottom = 8.dp)
             ) {
                 items(visibleOutcomes, key = { it.id }) { outcome ->
-                    OutcomeCard(outcome = outcome)
+                    OutcomeCard(
+                        outcome = outcome,
+                        recordedEvents = recordedEvents,
+                        onExportOutcomeCsv = onExportOutcomeCsv
+                    )
                 }
             }
         }
@@ -1319,7 +1490,20 @@ private fun OutcomesTabContent(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
+private fun OutcomeCard(
+    outcome: TrackedOutcomeEvent,
+    recordedEvents: List<RecordedRuleEvent>,
+    onExportOutcomeCsv: (String) -> String?
+) {
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboardManager = LocalClipboardManager.current
+    var expanded by rememberSaveable(outcome.id) { mutableStateOf(false) }
+
+    val trajectory = remember(outcome, recordedEvents) {
+        RuleEventRecorder.resolveOutcomeTrajectory(outcome, recordedEvents)
+    }
+
     val rawRetPct = outcome.forwardReturnPct
     val effectiveRetPct = outcome.effectiveReturnPct
     val isResolved = outcome.isResolved && rawRetPct != null && effectiveRetPct != null
@@ -1336,7 +1520,11 @@ private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(
             1.dp,
-            if (isResolved) statusColor.copy(alpha = 0.45f) else ElevatedBorder
+            when {
+                expanded -> AccentBlue.copy(alpha = 0.55f)
+                isResolved -> statusColor.copy(alpha = 0.45f)
+                else -> ElevatedBorder
+            }
         ),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1347,7 +1535,9 @@ private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1369,23 +1559,44 @@ private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                Surface(
-                    color = statusColor.copy(alpha = 0.16f),
-                    shape = RoundedCornerShape(6.dp),
-                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.6f))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val badgeText = when {
-                        !isResolved -> "PENDING (+${outcome.trackOutcomeMinutes}m)"
-                        outcome.expectedSide != null ->
-                            "${outcome.expectedSide} ${TelemetryFormat.signedPct(effectiveRetPct, 2)}"
-                        else -> "RAW ${TelemetryFormat.signedPct(rawRetPct, 2)}"
+                    Surface(
+                        color = statusColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.6f))
+                    ) {
+                        val badgeText = when {
+                            !isResolved -> "PENDING (+${outcome.trackOutcomeMinutes}m)"
+                            outcome.expectedSide != null ->
+                                "${outcome.expectedSide} ${TelemetryFormat.signedPct(effectiveRetPct, 2)}"
+                            else -> "RAW ${TelemetryFormat.signedPct(rawRetPct, 2)}"
+                        }
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                            color = statusColor,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    val stepCountLabel = if (trajectory.postTriggerPoints.isNotEmpty()) {
+                        "${trajectory.preTriggerPoints.size}+${trajectory.postTriggerPoints.size}b"
+                    } else {
+                        "${trajectory.preTriggerPoints.size}b"
                     }
                     Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
-                        color = statusColor,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        text = stepCountLabel,
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        color = MutedText
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (expanded) "Collapse Outcome Scans" else "Expand Outcome Scans",
+                        tint = GrayText,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -1421,6 +1632,169 @@ private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
                 ScoreSnapshotChip("Inv", f.inv, LightText)
                 ScoreSnapshotChip("Crowd", f.crowd, TelemetryFormat.crowdingColor(f.crowd))
                 ScoreSnapshotChip("Trade", f.trade, if (f.trade >= 70) GreenPositive else LightText)
+            }
+
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    HorizontalDivider(color = ElevatedBorder)
+
+                    val firstLabel = trajectory.steps.firstOrNull()?.scanLabel ?: "t0"
+                    val lastLabel = trajectory.steps.lastOrNull()?.scanLabel ?: "t0"
+                    val isFallback = trajectory.historySource == RuleEventRecorder.HISTORY_SOURCE_TRIGGER_FALLBACK
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FlowRow(
+                                modifier = Modifier.weight(1f, fill = false),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SheetSummaryPill(
+                                    text = "WINDOW $firstLabel..$lastLabel • ${trajectory.steps.size} SCANS",
+                                    accent = AccentBlue
+                                )
+                                SheetSummaryPill(
+                                    text = "PRE ${trajectory.preTriggerPoints.size}",
+                                    accent = CyanAbsorption
+                                )
+                                if (trajectory.postTriggerPoints.isNotEmpty()) {
+                                    SheetSummaryPill(
+                                        text = "POST +${trajectory.postTriggerPoints.size}",
+                                        accent = AccentBlue
+                                    )
+                                }
+                                if (isFallback) {
+                                    SheetSummaryPill(
+                                        text = "SNAPSHOT ONLY",
+                                        accent = AmberWarning
+                                    )
+                                }
+                                outcome.maxFavorableExcursionPct?.let { mfe ->
+                                    SheetSummaryPill(
+                                        text = "MFE ${TelemetryFormat.signedPct(mfe, 2)}",
+                                        accent = GreenPositive
+                                    )
+                                }
+                                outcome.maxAdverseExcursionPct?.let { mae ->
+                                    SheetSummaryPill(
+                                        text = "MAE ${TelemetryFormat.signedPct(mae, 2)}",
+                                        accent = CoralNegative
+                                    )
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val csv = onExportOutcomeCsv(outcome.id)
+                                            ?: RuleEventRecorder.formatSingleOutcomeCsv(outcome, recordedEvents)
+                                        clipboardManager.setText(AnnotatedString(csv))
+                                        Toast.makeText(
+                                            context,
+                                            "Copied ${outcome.symbol} (${trajectory.steps.size} scan rows) CSV",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = DebugPanelBg,
+                                        contentColor = AccentBlue
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.ContentCopy,
+                                        contentDescription = "Copy Outcome CSV",
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Copy CSV",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val csv = onExportOutcomeCsv(outcome.id)
+                                            ?: RuleEventRecorder.formatSingleOutcomeCsv(outcome, recordedEvents)
+                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(
+                                                Intent.EXTRA_SUBJECT,
+                                                "PerpRadar ${outcome.symbol} ${outcome.tag} Scan CSV"
+                                            )
+                                            putExtra(Intent.EXTRA_TEXT, csv)
+                                        }
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent.createChooser(sendIntent, "Share Outcome Scan CSV")
+                                            )
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                "Unable to share CSV: ${err.message ?: "No compatible app found"}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = DebugPanelBg,
+                                        contentColor = CyanAbsorption
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Share Outcome CSV",
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = "Share CSV",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isFallback) {
+                            Text(
+                                text = "Trigger snapshot only — no pre-trigger scans captured yet.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = GrayText
+                            )
+                        }
+                    }
+
+                    EventTrajectoryTable(
+                        points = trajectory.allPoints,
+                        triggerIndex = trajectory.triggerIndex
+                    )
+                }
             }
         }
     }

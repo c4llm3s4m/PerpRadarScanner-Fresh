@@ -296,6 +296,7 @@ fun ScannerScreen(
             onDeleteRule = viewModel::deleteRule,
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
+            onExportOutcomeCsv = viewModel::exportSingleOutcomeCsv,
             onClosePosition = viewModel::closePaperPosition,
             onResetPaperAccount = viewModel::resetPaperAccount,
             onCompilePrompt = viewModel::compileRuleFromPrompt,

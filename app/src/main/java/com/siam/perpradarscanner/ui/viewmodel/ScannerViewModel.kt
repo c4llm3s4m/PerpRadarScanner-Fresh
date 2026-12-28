@@ -1207,6 +1207,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
 
+    fun exportSingleOutcomeCsv(outcomeId: String): String? =
+        ruleEventRecorder.exportSingleOutcomeCsv(outcomeId)
+
     fun closePaperPosition(positionId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val sym = paperBotEngine.openPositions.value.firstOrNull { it.id == positionId }?.symbol
@@ -1277,6 +1280,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         for (row in rows) {
             telemetryHistoryBuffer.record(row)
+        }
+        ruleEventRecorder.onScanBatch(rows)
+
+        for (row in rows) {
             val history = telemetryHistoryBuffer.history(row.symbol, row.timeframe)
 
             val (fundingRate, nextFundingTimeMs) = resolveFundingContext(row.symbol)
@@ -1319,7 +1326,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             ruleEventRecorder.registerOutcomeTag(
                                 rule = rule,
                                 action = action,
-                                currentRow = row
+                                currentRow = row,
+                                historySnapshots = history
                             )
                         }
                         is PaperBotAction -> {

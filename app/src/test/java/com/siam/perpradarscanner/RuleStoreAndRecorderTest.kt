@@ -703,4 +703,122 @@ class RuleStoreAndRecorderTest {
         assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.IS_LEVERAGED_STANDOFF))
         assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.HAS_SQUEEZE_RISK))
     }
+
+    @Test
+    fun outcomeTrajectory_capturesPreAndPostTriggerScans_tracksExcursions_andExportsSingleCsv() {
+        val eventsFile = File(tempFolder.root, "trajectory_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val shortRule = RuleStore.defaultPresets().first { it.id == "preset_aplus_short_harvester" }
+        val tagAction = TagEventAction(tag = "A_PLUS_SHORT", trackOutcomeMinutes = 30)
+
+        val pre1 = sampleRow(symbol = "BANKUSDT", livePrice = 0.01940, updatedAtMs = 1_000_000L).copy(
+            confirmedStage = "RANGEBOUND / ROTATION"
+        )
+        val pre2 = sampleRow(symbol = "BANKUSDT", livePrice = 0.01875, updatedAtMs = 1_060_000L).copy(
+            confirmedStage = "EARLY BULL"
+        )
+        val t0 = sampleRow(symbol = "BANKUSDT", livePrice = 0.01877, updatedAtMs = 1_120_000L).copy(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR
+        )
+
+        val registered = recorder.registerOutcomeTag(
+            rule = shortRule,
+            action = tagAction,
+            currentRow = t0,
+            historySnapshots = listOf(pre1, pre2, t0)
+        )
+        assertNotNull(registered)
+        requireNotNull(registered)
+        assertEquals(3, registered.preTriggerPoints.size)
+        assertEquals(BearSubStage.EARLY_BEAR.name, registered.triggerFeatures.bearSubStage)
+        assertEquals(0.0, registered.maxFavorableExcursionPct ?: -1.0, 1e-9)
+        assertEquals(0.0, registered.maxAdverseExcursionPct ?: 1.0, 1e-9)
+
+        // Post-trigger scans across 30m horizon: adverse bounce (+2%) then favorable drop (-4%) then final (-3%)
+        val post1 = sampleRow(symbol = "BANKUSDT", livePrice = 0.0191454, updatedAtMs = 1_320_000L) // +2% raw -> -2% SHORT
+        val post2 = sampleRow(symbol = "BANKUSDT", livePrice = 0.0180192, updatedAtMs = 1_620_000L) // -4% raw -> +4% SHORT
+        val resolveRow = sampleRow(symbol = "BANKUSDT", livePrice = 0.0182069, updatedAtMs = 2_920_000L) // -3% raw -> +3% SHORT
+
+        assertTrue(recorder.onScanBatch(listOf(post1)) > 0)
+        assertTrue(recorder.onScanBatch(listOf(post2)) > 0)
+        assertTrue(recorder.onScanBatch(listOf(resolveRow)) > 0)
+
+        // Reload from disk and verify pre/post + MFE/MAE persisted cleanly
+        val reloaded = RuleEventRecorder(eventsFile)
+        val stored = reloaded.trackedOutcomes.value.single()
+        assertTrue(stored.isResolved)
+        assertEquals(3, stored.preTriggerPoints.size)
+        assertEquals(3, stored.postTriggerPoints.size)
+        assertEquals(4.0, stored.maxFavorableExcursionPct ?: 0.0, 1e-3)
+        assertEquals(-2.0, stored.maxAdverseExcursionPct ?: 0.0, 1e-3)
+
+        val trajectory = RuleEventRecorder.resolveOutcomeTrajectory(stored, reloaded.recordedEvents.value)
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_OUTCOME_PRE, trajectory.historySource)
+        assertEquals(listOf("t-2", "t-1", "t0", "t+1", "t+2", "t+3"), trajectory.steps.map { it.scanLabel })
+        assertEquals(2, trajectory.triggerIndex)
+
+        val csv = reloaded.exportSingleOutcomeCsv(stored.id)
+        assertNotNull(csv)
+        val lines = csv!!.trimEnd().lines()
+        assertEquals(7, lines.size)
+        val headerCols = lines[0].split(",")
+        assertEquals(39, headerCols.size)
+        assertTrue(headerCols.contains("effortRatio"))
+        assertTrue(headerCols.contains("bearSubStage"))
+        assertEquals(39, lines[3].split(",").size)
+        assertTrue(lines[3].contains(",t0,0,TRIGGER,"))
+        assertTrue(lines[3].contains(",EARLY_BEAR,"))
+        assertTrue(lines[4].contains(",t+1,1,POST_TRIGGER,"))
+    }
+
+    @Test
+    fun onScanBatch_appendsPostTriggerPointsToUnpairedRecordedEvents_andLegacyOutcomeFallsBackCleanly() {
+        val eventsFile = File(tempFolder.root, "event_post_trigger.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val recordOnlyRule = TelemetryRule(
+            id = "record_only_rule",
+            name = "Record Only",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(RecordEventAction(tag = "REC_ONLY", includeHistoryScans = 5))
+        )
+        val r1 = sampleRow(symbol = "ETHUSDT", livePrice = 2000.0, updatedAtMs = 1_000_000L)
+        val r2 = sampleRow(symbol = "ETHUSDT", livePrice = 2010.0, updatedAtMs = 1_060_000L)
+        val r3 = sampleRow(symbol = "ETHUSDT", livePrice = 2025.0, updatedAtMs = 1_300_000L)
+
+        val evt = recorder.recordSnapshotEvent(
+            rule = recordOnlyRule,
+            action = RecordEventAction(tag = "REC_ONLY", includeHistoryScans = 5),
+            historySnapshots = listOf(r1, r2)
+        )
+        assertNotNull(evt)
+        assertEquals(1, recorder.onScanBatch(listOf(r3)))
+        val updatedEvt = recorder.recordedEvents.value.single()
+        val mergedPost = RuleEventRecorder.resolveEventPostTriggerPoints(updatedEvt, emptyList())
+        assertEquals(1, mergedPost.size)
+        assertEquals(2025.0, mergedPost.single().livePrice, 1e-9)
+
+        // Legacy outcome without preTriggerPoints / postTriggerPoints falls back to t0 snapshot only
+        val legacyOutcome = TrackedOutcomeEvent(
+            id = "legacy_t0_only",
+            ruleId = "other_rule",
+            ruleName = "Other Rule",
+            tag = "LEGACY",
+            symbol = "BTCUSDT",
+            timeframe = "5m",
+            triggeredAtMs = 1_000_000L,
+            entryPrice = 100.0,
+            trackOutcomeMinutes = 30,
+            targetAtMs = 2_800_000L,
+            triggerFeatures = com.siam.perpradarscanner.data.rule.RecordedScanPoint.fromRow(r1)
+        )
+        val fallbackTraj = RuleEventRecorder.resolveOutcomeTrajectory(legacyOutcome, emptyList())
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_TRIGGER_FALLBACK, fallbackTraj.historySource)
+        assertEquals(listOf("t0"), fallbackTraj.steps.map { it.scanLabel })
+        assertEquals(0, fallbackTraj.triggerIndex)
+    }
 }
