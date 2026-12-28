@@ -1,0 +1,138 @@
+package com.siam.perpradarscanner.data.pref
+
+import android.content.Context
+import androidx.core.content.edit
+import com.siam.perpradarscanner.data.engine.ValtEngine
+import com.siam.perpradarscanner.data.model.ScanCadence
+import com.siam.perpradarscanner.data.model.Timeframe
+import com.siam.perpradarscanner.data.model.UniversePreset
+import com.siam.perpradarscanner.data.model.ValtMoveMode
+
+class ScannerPreferences(context: Context) {
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getPinnedSymbols(): Set<String> =
+        prefs.getStringSet(KEY_PINNED_SYMBOLS, emptySet())?.toSet() ?: emptySet()
+
+    fun setPinnedSymbols(symbols: Set<String>) {
+        prefs.edit {
+            putStringSet(KEY_PINNED_SYMBOLS, symbols.toSet())
+        }
+    }
+
+    fun getTimeframe(): String {
+        val raw = prefs.getString(KEY_TIMEFRAME, Timeframe.TF_5M.apiValue)
+        return Timeframe.entries.firstOrNull {
+            it.apiValue.equals(raw, ignoreCase = true)
+        }?.apiValue ?: Timeframe.TF_5M.apiValue
+    }
+
+    fun setTimeframe(tf: String) {
+        val valid = Timeframe.entries.firstOrNull {
+            it.apiValue.equals(tf, ignoreCase = true)
+        }?.apiValue ?: Timeframe.TF_5M.apiValue
+        prefs.edit {
+            putString(KEY_TIMEFRAME, valid)
+        }
+    }
+
+    fun getPreset(): UniversePreset {
+        val raw = prefs.getString(KEY_PRESET, UniversePreset.TOP_20_VOL.name)
+        return runCatching { UniversePreset.valueOf(raw ?: "") }
+            .getOrDefault(UniversePreset.TOP_20_VOL)
+    }
+
+    fun setPreset(preset: UniversePreset) {
+        prefs.edit {
+            putString(KEY_PRESET, preset.name)
+        }
+    }
+
+    fun getCadence(): ScanCadence {
+        val raw = prefs.getString(KEY_CADENCE, ScanCadence.SEC_45.name)
+        return runCatching { ScanCadence.valueOf(raw ?: "") }
+            .getOrDefault(ScanCadence.SEC_45)
+    }
+
+    fun setCadence(cadence: ScanCadence) {
+        prefs.edit {
+            putString(KEY_CADENCE, cadence.name)
+        }
+    }
+
+    fun getTargetVolPct(timeframe: String): Double {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        val key = "${KEY_TARGET_VOL_PREFIX}$canonicalTf"
+        val defaultVal = ValtEngine.defaultSpecForTimeframe(canonicalTf).minTargetVolPct
+        if (!prefs.contains(key)) {
+            return defaultVal
+        }
+        val raw = prefs.getFloat(key, defaultVal.toFloat())
+        return raw.toDouble().coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
+    }
+
+    fun setTargetVolPct(timeframe: String, value: Double) {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        val clamped = value.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
+        prefs.edit {
+            putFloat("${KEY_TARGET_VOL_PREFIX}$canonicalTf", clamped.toFloat())
+        }
+    }
+
+    fun resetTargetVolPct(timeframe: String) {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        prefs.edit {
+            remove("${KEY_TARGET_VOL_PREFIX}$canonicalTf")
+        }
+    }
+
+    fun getValtMoveMode(): ValtMoveMode {
+        val raw = prefs.getString(KEY_VALT_MOVE_MODE, ValtMoveMode.FULL_CANDLE.name)
+        return runCatching { ValtMoveMode.valueOf(raw ?: "") }
+            .getOrDefault(ValtMoveMode.FULL_CANDLE)
+    }
+
+    fun setValtMoveMode(mode: ValtMoveMode) {
+        prefs.edit {
+            putString(KEY_VALT_MOVE_MODE, mode.name)
+        }
+    }
+
+    fun isAlertsEnabled(): Boolean = prefs.getBoolean(KEY_ALERTS_ENABLED, true)
+
+    fun setAlertsEnabled(enabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_ALERTS_ENABLED, enabled)
+        }
+    }
+
+    fun getCleanSignalsOnly(): Boolean = prefs.getBoolean(KEY_CLEAN_SIGNALS_ONLY, true)
+
+    fun setCleanSignalsOnly(enabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_CLEAN_SIGNALS_ONLY, enabled)
+        }
+    }
+
+    fun isBgScanEnabled(): Boolean = prefs.getBoolean(KEY_BG_SCAN_ENABLED, false)
+
+    fun setBgScanEnabled(enabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_BG_SCAN_ENABLED, enabled)
+        }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "perp_radar_scanner_prefs"
+        private const val KEY_PINNED_SYMBOLS = "pinned_symbols"
+        private const val KEY_TIMEFRAME = "timeframe"
+        private const val KEY_PRESET = "universe_preset"
+        private const val KEY_CADENCE = "scan_cadence"
+        private const val KEY_TARGET_VOL_PREFIX = "valt_target_vol_"
+        private const val KEY_VALT_MOVE_MODE = "valt_move_mode"
+        private const val KEY_ALERTS_ENABLED = "alerts_enabled"
+        private const val KEY_CLEAN_SIGNALS_ONLY = "clean_signals_only"
+        private const val KEY_BG_SCAN_ENABLED = "bg_scan_enabled"
+    }
+}

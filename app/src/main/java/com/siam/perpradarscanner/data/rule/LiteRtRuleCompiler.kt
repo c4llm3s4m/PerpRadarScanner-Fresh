@@ -1,0 +1,455 @@
+package com.siam.perpradarscanner.data.rule
+
+import android.content.Context
+import com.siam.perpradarscanner.data.model.Timeframe
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.serialization.json.Json
+import java.util.Locale
+
+enum class CompilerBackendMode(val label: String) {
+    DETERMINISTIC_FALLBACK("DETERMINISTIC")
+}
+
+sealed interface RuleCompileResult {
+    data class Success(
+        val rule: TelemetryRule,
+        val rawJson: String,
+        val backend: CompilerBackendMode
+    ) : RuleCompileResult
+
+    data class Failure(
+        val reason: String,
+        val rawOutput: String? = null
+    ) : RuleCompileResult
+}
+
+data class RuleCompilerStatus(
+    val isCompiling: Boolean = false,
+    val lastError: String? = null
+)
+
+class LiteRtRuleCompiler() {
+
+    @Suppress("UNUSED_PARAMETER")
+    constructor(context: Context) : this()
+
+    private val prettyRuleJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
+        classDiscriminator = "type"
+    }
+
+    private val _status = MutableStateFlow(RuleCompilerStatus())
+    val status: StateFlow<RuleCompilerStatus> = _status.asStateFlow()
+
+    fun clearLastError() {
+        _status.update { it.copy(lastError = null) }
+    }
+
+    fun parseAndValidateRuleJson(
+        rawOutput: String,
+        backend: CompilerBackendMode = CompilerBackendMode.DETERMINISTIC_FALLBACK
+    ): RuleCompileResult {
+        val candidate = extractJsonPayload(rawOutput)
+            ?: return RuleCompileResult.Failure(
+                reason = "No JSON object or array found in compiler output.",
+                rawOutput = rawOutput
+            )
+
+        val decodedRule = runCatching {
+            if (candidate.startsWith("[")) {
+                val list = RuleJson.decodeRules(candidate)
+                if (list.size != 1) {
+                    return RuleCompileResult.Failure(
+                        reason = "Expected exactly 1 TelemetryRule in JSON array, found ${list.size}.",
+                        rawOutput = rawOutput
+                    )
+                }
+                list.first()
+            } else {
+                RuleJson.json.decodeFromString<TelemetryRule>(candidate)
+            }
+        }.getOrElse { err ->
+            return RuleCompileResult.Failure(
+                reason = "Invalid TelemetryRule JSON: ${err.message ?: "decode error"}",
+                rawOutput = rawOutput
+            )
+        }
+
+        if (decodedRule.conditions.all.isEmpty() && decodedRule.conditions.any.isEmpty()) {
+            return RuleCompileResult.Failure(
+                reason = "Compiled rule must define at least one condition in 'all' or 'any'.",
+                rawOutput = rawOutput
+            )
+        }
+        if (decodedRule.actions.isEmpty()) {
+            return RuleCompileResult.Failure(
+                reason = "Compiled rule must define at least one action.",
+                rawOutput = rawOutput
+            )
+        }
+
+        val normalizedTimeframe = decodedRule.timeframeFilter
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { tf ->
+                Timeframe.entries.firstOrNull { it.apiValue.equals(tf, ignoreCase = true) }?.apiValue
+            }
+
+        val normalizedRule = decodedRule.copy(
+            id = decodedRule.id.trim().ifBlank { "custom_${System.currentTimeMillis()}" },
+            name = decodedRule.name.trim().ifBlank { "Custom Telemetry Rule" },
+            enabled = true,
+            timeframeFilter = normalizedTimeframe,
+            cooldownScans = decodedRule.cooldownScans.coerceAtLeast(1)
+        )
+
+        val canonicalJson = prettyRuleJson.encodeToString(normalizedRule)
+        return RuleCompileResult.Success(
+            rule = normalizedRule,
+            rawJson = canonicalJson,
+            backend = backend
+        )
+    }
+
+    fun compilePrompt(prompt: String): RuleCompileResult {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) {
+            val err = "Enter a natural-language trading rule prompt first."
+            _status.update { it.copy(isCompiling = false, lastError = err) }
+            return RuleCompileResult.Failure(err)
+        }
+
+        _status.update { it.copy(isCompiling = true, lastError = null) }
+        val result = compileDeterministicFallback(trimmed)
+        val err = (result as? RuleCompileResult.Failure)?.reason
+        _status.update { it.copy(isCompiling = false, lastError = err) }
+        return result
+    }
+
+    fun compileDeterministicFallback(prompt: String): RuleCompileResult {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) {
+            return RuleCompileResult.Failure("Prompt cannot be empty.")
+        }
+
+        val lower = trimmed.lowercase(Locale.US)
+        val allConditions = ArrayList<RuleCondition>()
+
+        // Timeframe detection
+        val timeframe = Regex("""\b(1m|5m|15m|30m|1h|4h|1d)\b""", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+            ?.groupValues
+            ?.get(1)
+            ?.let { tf -> if (tf.equals("1d", ignoreCase = true)) "1D" else tf.lowercase(Locale.US) }
+
+        // Stage detection
+        when {
+            lower.contains("early bull") && !lower.contains("a+ long") && !lower.contains("clean early bull") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "EARLY BULL"))
+            }
+            lower.contains("established bull") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "ESTABLISHED BULL"))
+            }
+            lower.contains("late-stage bull") || lower.contains("late stage bull") || lower.contains("late bull") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "LATE-STAGE BULL"))
+            }
+            lower.contains("bull exhaustion") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "BULL EXHAUSTION"))
+            }
+            lower.contains("distribution") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "DISTRIBUTION"))
+            }
+            lower.contains("early bear") && !lower.contains("clean early bear") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "EARLY / ESTABLISHED BEAR"))
+                allConditions.add(EnumCondition(EnumField.BEAR_SUB_STAGE, EnumOp.EQ, "EARLY_BEAR"))
+            }
+            lower.contains("established bear") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "EARLY / ESTABLISHED BEAR"))
+                allConditions.add(EnumCondition(EnumField.BEAR_SUB_STAGE, EnumOp.EQ, "ESTABLISHED_BEAR"))
+            }
+            lower.contains("late-stage bear") || lower.contains("late stage bear") -> {
+                allConditions.add(EnumCondition(EnumField.CONFIRMED_STAGE, EnumOp.EQ, "LATE-STAGE BEAR / SQUEEZE RISK"))
+            }
+        }
+
+        // Boolean telemetry presets & gates
+        if (lower.contains("a+ long") || lower.contains("a plus long")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_A_PLUS_LONG, BooleanOp.IS, true))
+        }
+        if (lower.contains("a+ short") || lower.contains("a plus short")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_A_PLUS_SHORT, BooleanOp.IS, true))
+        }
+        if (lower.contains("clean bull") || lower.contains("clean early bull")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_CLEAN_BULL, BooleanOp.IS, true))
+        }
+        if (lower.contains("clean bear") || lower.contains("clean early bear")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_CLEAN_BEAR, BooleanOp.IS, true))
+        }
+        if (lower.contains("near early bull")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_NEAR_EARLY_BULL, BooleanOp.IS, true))
+        }
+        if (lower.contains("active vol") || lower.contains("not dead market") || lower.contains("!dead")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+        } else if (lower.contains("dead market")) {
+            allConditions.add(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, true))
+        }
+        if (lower.contains("short trap")) {
+            allConditions.add(BooleanCondition(BooleanField.SHORT_TRAP, BooleanOp.IS, true))
+        }
+        if (lower.contains("long trap")) {
+            allConditions.add(BooleanCondition(BooleanField.LONG_TRAP, BooleanOp.IS, true))
+        }
+
+        // Numeric field patterns
+        extractNumericCondition(
+            lower,
+            Regex("""(?:trade|tradeability)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
+            NumericField.TRADE
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""(?:struct|structural)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
+            NumericField.STRUCT
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""(?:tact|tactical)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
+            NumericField.TACT
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""(?:inv|inventory)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
+            NumericField.INV
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""(?:crowd|crowding)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
+            NumericField.CROWD
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""(?:24h(?:\s*(?:change|chg))?|change\s*24h)\s*(>=|<=|>|<|==|=|at least|above|below|under)?\s*(-?\d+(?:\.\d+)?)\s*%?"""),
+            NumericField.CHANGE_24H_PCT,
+            defaultOp = NumericOp.GTE
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""effort(?:\s*ratio)?\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
+            NumericField.EFFORT_RATIO
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""oi\s*(?:delta|chg)(?:\s*%)?\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)\s*%?"""),
+            NumericField.OI_DELTA_PCT
+        )?.let { allConditions.add(it) }
+
+        extractNumericCondition(
+            lower,
+            Regex("""oi\s*20b(?:\s*%)?\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)\s*%?"""),
+            NumericField.OI_20B_PCT
+        )?.let { allConditions.add(it) }
+
+        // OI Regime transitions & checks
+        val changedOiMatch = Regex(
+            """oi(?:\s*regime)?\s*(?:changed\s+)?from\s+(new shorts|new longs|long exit|short exit|neutral)\s+to\s+(new shorts|new longs|long exit|short exit|neutral)"""
+        ).find(lower)
+        if (changedOiMatch != null) {
+            allConditions.add(
+                EnumCondition(
+                    field = EnumField.OI_REGIME,
+                    op = EnumOp.CHANGED_FROM_TO,
+                    value = changedOiMatch.groupValues[2].uppercase(Locale.US),
+                    fromValue = changedOiMatch.groupValues[1].uppercase(Locale.US),
+                    lookbackScans = 1
+                )
+            )
+        } else {
+            val becameOiMatch = Regex(
+                """oi(?:\s*regime)?\s*(?:became|flipped\s+to|->|to)\s*(long exit|short exit|new longs|new shorts|neutral)"""
+            ).find(lower)
+            if (becameOiMatch != null) {
+                allConditions.add(
+                    EnumCondition(
+                        field = EnumField.OI_REGIME,
+                        op = EnumOp.BECAME,
+                        value = becameOiMatch.groupValues[1].uppercase(Locale.US),
+                        lookbackScans = 1
+                    )
+                )
+            } else {
+                val eqOiMatch = Regex(
+                    """oi(?:\s*regime)?\s*(?:is|==|=)\s*(long exit|short exit|new longs|new shorts|neutral)"""
+                ).find(lower)
+                if (eqOiMatch != null) {
+                    allConditions.add(
+                        EnumCondition(
+                            field = EnumField.OI_REGIME,
+                            op = EnumOp.EQ,
+                            value = eqOiMatch.groupValues[1].uppercase(Locale.US)
+                        )
+                    )
+                }
+            }
+        }
+
+        if (allConditions.isEmpty()) {
+            return RuleCompileResult.Failure(
+                reason = "Could not recognize telemetry conditions. Try phrases like 'EARLY BULL', 'DISTRIBUTION', 'trade >= 70', 'crowd <= 35', 'OI became LONG EXIT', or 'A+ long'."
+            )
+        }
+
+        // Actions detection
+        val actions = ArrayList<RuleAction>()
+        val baseTag = buildTagFromPrompt(lower, allConditions)
+
+        val recordMatch = Regex("""\brecord(?:\s+(\d+)\s*b(?:ars?)?)?\b""").find(lower)
+        if (recordMatch != null) {
+            val bars = recordMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 10) ?: 10
+            actions.add(RecordEventAction(tag = baseTag, includeHistoryScans = bars))
+        }
+
+        val tagMatch = Regex("""\b(?:tag|track|outcome)\s*\+?(\d+)\s*m\b""").find(lower)
+        if (tagMatch != null) {
+            val mins = tagMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 1440) ?: 30
+            actions.add(TagEventAction(tag = baseTag, trackOutcomeMinutes = mins))
+        }
+
+        val explicitLev = Regex("""(\d+)\s*x\b""").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        val explicitSl = Regex("""\b(?:sl|stop\s*loss)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%?""").find(lower)?.groupValues?.get(1)?.toDoubleOrNull()
+        val explicitTp = Regex("""\b(?:tp|take\s*profit)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%?""").find(lower)?.groupValues?.get(1)?.toDoubleOrNull()
+        val explicitRisk = Regex("""\brisk\s*[:=]?\s*(\d+(?:\.\d+)?)\s*%?""").find(lower)?.groupValues?.get(1)?.toDoubleOrNull()
+
+        val wantsPaperBot = lower.contains("paper bot") ||
+            lower.contains("paperbot") ||
+            explicitLev != null ||
+            explicitSl != null ||
+            explicitTp != null
+
+        if (wantsPaperBot) {
+            val explicitSide = Regex("""(?:paper\s*bot\s+)?\b(long|short)\s+\d+x""").find(lower)?.groupValues?.get(1)
+                ?: Regex("""\b(?:paper\s*bot|side)\s*[:=]?\s*(long|short)\b""").find(lower)?.groupValues?.get(1)
+                ?: Regex("""^(?:go\s+)?(long|short)\b""").find(lower)?.groupValues?.get(1)
+
+            val inferredSide = when {
+                explicitSide != null -> explicitSide.uppercase(Locale.US)
+                lower.contains("distribution") || lower.contains("fade") || lower.contains("bear") || lower.contains("a+ short") -> "SHORT"
+                else -> "LONG"
+            }
+            actions.add(
+                PaperBotAction(
+                    side = inferredSide,
+                    maxLeverage = explicitLev ?: 3,
+                    stopLossPct = explicitSl ?: 2.0,
+                    takeProfitPct = explicitTp ?: 3.0,
+                    positionRiskPct = explicitRisk ?: PaperBotAction.MAX_POSITION_RISK_PCT
+                )
+            )
+        }
+
+        val ruleName = buildNameFromPrompt(trimmed, allConditions, actions)
+        if (lower.contains("alert") || lower.contains("notify") || actions.isEmpty()) {
+            val priority = if (lower.contains("high") || lower.contains("urgent")) "HIGH" else "NORMAL"
+            actions.add(AlertAction(title = ruleName, priority = priority))
+        }
+
+        val draft = TelemetryRule(
+            id = "custom_${System.currentTimeMillis()}",
+            name = ruleName,
+            enabled = true,
+            timeframeFilter = timeframe,
+            cooldownScans = 3,
+            conditions = ConditionGroup(all = allConditions.distinct()),
+            actions = actions
+        )
+
+        val encoded = RuleJson.json.encodeToString(draft)
+        return parseAndValidateRuleJson(encoded, CompilerBackendMode.DETERMINISTIC_FALLBACK)
+    }
+
+    private fun extractNumericCondition(
+        lowerPrompt: String,
+        regex: Regex,
+        field: NumericField,
+        defaultOp: NumericOp? = null
+    ): NumericCondition? {
+        val match = regex.find(lowerPrompt) ?: return null
+        val opStr = match.groupValues[1].trim()
+        val value = match.groupValues[2].toDoubleOrNull() ?: return null
+        val op = when (opStr) {
+            ">" -> NumericOp.GT
+            ">=", "at least", "above" -> NumericOp.GTE
+            "<" -> NumericOp.LT
+            "<=", "below", "under" -> NumericOp.LTE
+            "=", "==" -> NumericOp.EQ
+            "" -> defaultOp ?: return null
+            else -> return null
+        }
+        return NumericCondition(field = field, op = op, value = value)
+    }
+
+    private fun buildTagFromPrompt(lower: String, conditions: List<RuleCondition>): String {
+        return when {
+            lower.contains("distribution") -> "DISTRIBUTION_FADE"
+            lower.contains("a+ long") || lower.contains("a plus long") -> "A_PLUS_LONG"
+            lower.contains("a+ short") || lower.contains("a plus short") -> "A_PLUS_SHORT"
+            lower.contains("squeeze") -> "OI_SQUEEZE"
+            lower.contains("exhaustion") -> "EXHAUSTION_FADE"
+            else -> {
+                val firstEnum = conditions.filterIsInstance<EnumCondition>().firstOrNull()
+                firstEnum?.value?.replace(Regex("[^A-Za-z0-9]+"), "_")?.trim('_') ?: "CUSTOM_SIGNAL"
+            }
+        }
+    }
+
+    private fun buildNameFromPrompt(
+        prompt: String,
+        conditions: List<RuleCondition>,
+        actions: List<RuleAction>
+    ): String {
+        val bot = actions.filterIsInstance<PaperBotAction>().firstOrNull()
+        val stage = conditions.filterIsInstance<EnumCondition>()
+            .firstOrNull { it.field == EnumField.CONFIRMED_STAGE }
+            ?.value
+        if (bot != null && stage != null) {
+            return "$stage ${bot.side} ${bot.maxLeverage}x Bot"
+        }
+        val clean = prompt.replace(Regex("\\s+"), " ").trim()
+        return if (clean.length <= 42) clean else clean.take(39).trimEnd() + "..."
+    }
+
+    private fun extractJsonPayload(rawOutput: String): String? {
+        val trimmed = rawOutput.trim()
+        if (trimmed.isEmpty()) return null
+
+        val unfenced = trimmed
+            .replace(Regex("^```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s*```$"), "")
+            .trim()
+
+        val firstObj = unfenced.indexOf('{')
+        val firstArr = unfenced.indexOf('[')
+        val startIdx = when {
+            firstObj >= 0 && firstArr >= 0 -> minOf(firstObj, firstArr)
+            firstObj >= 0 -> firstObj
+            firstArr >= 0 -> firstArr
+            else -> return null
+        }
+
+        val endChar = if (unfenced[startIdx] == '[') ']' else '}'
+        val endIdx = unfenced.lastIndexOf(endChar)
+        if (endIdx <= startIdx) return null
+        return unfenced.substring(startIdx, endIdx + 1).trim()
+    }
+}

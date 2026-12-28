@@ -1,0 +1,1344 @@
+package com.siam.perpradarscanner.ui.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.siam.perpradarscanner.data.engine.FlowConsensusEngine
+import com.siam.perpradarscanner.data.engine.OiFlowRegimeEngine
+import com.siam.perpradarscanner.data.engine.OrderFlowWyckoffEngine
+import com.siam.perpradarscanner.data.engine.ScannerEvaluator
+import com.siam.perpradarscanner.data.engine.SmpeEngine
+import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
+import com.siam.perpradarscanner.data.engine.UniverseResolver
+import com.siam.perpradarscanner.data.engine.ValtEngine
+import com.siam.perpradarscanner.data.model.BearSubStage
+import com.siam.perpradarscanner.data.model.ExchangeSymbolInfo
+import com.siam.perpradarscanner.data.model.LimiterState
+import com.siam.perpradarscanner.data.model.RateLimitTelemetry
+import com.siam.perpradarscanner.data.model.ScanCadence
+import com.siam.perpradarscanner.data.model.ScannerFilter
+import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.SortColumn
+import com.siam.perpradarscanner.data.model.StageTransitionEvent
+import com.siam.perpradarscanner.data.model.SymbolDetailExtra
+import com.siam.perpradarscanner.data.model.SymbolSession
+import com.siam.perpradarscanner.data.model.Ticker24hrResponse
+import com.siam.perpradarscanner.data.model.Timeframe
+import com.siam.perpradarscanner.data.model.UniversePreset
+import com.siam.perpradarscanner.data.model.ValtMoveMode
+import com.siam.perpradarscanner.data.model.WsConnectionState
+import com.siam.perpradarscanner.data.alert.SignalAlertNotifier
+import com.siam.perpradarscanner.data.network.BinanceFuturesClient
+import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
+import com.siam.perpradarscanner.data.network.MarketWsBatch
+import com.siam.perpradarscanner.data.network.MarkPriceWsTick
+import com.siam.perpradarscanner.data.network.MiniTickerWsTick
+import com.siam.perpradarscanner.data.pref.ScannerPreferences
+import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.CompilerBackendMode
+import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
+import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.PaperBotPosition
+import com.siam.perpradarscanner.data.rule.RecordEventAction
+import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
+import com.siam.perpradarscanner.data.rule.RuleCompileResult
+import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
+import com.siam.perpradarscanner.data.rule.RuleEvaluator
+import com.siam.perpradarscanner.data.rule.RuleEventRecorder
+import com.siam.perpradarscanner.data.rule.RuleStore
+import com.siam.perpradarscanner.data.rule.TagEventAction
+import com.siam.perpradarscanner.data.rule.TelemetryHistoryBuffer
+import com.siam.perpradarscanner.data.rule.TelemetryRule
+import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
+import com.siam.perpradarscanner.service.ScannerForegroundService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+
+data class ScannerUiState(
+    val timeframe: String = "5m",
+    val preset: UniversePreset = UniversePreset.TOP_20_VOL,
+    val cadence: ScanCadence = ScanCadence.SEC_45,
+    val pinnedSymbols: Set<String> = emptySet(),
+    val selectedFilter: ScannerFilter = ScannerFilter.ALL,
+    val sortColumn: SortColumn = SortColumn.TRADE,
+    val sortAscending: Boolean = false,
+    val isScanning: Boolean = false,
+    val scanProgressCompleted: Int = 0,
+    val scanProgressTotal: Int = 0,
+    val nextScanCountdownSec: Int = 0,
+    val lastScanCompletedAtMs: Long = 0L,
+    val lastError: String? = null,
+    val rateLimit: RateLimitTelemetry = RateLimitTelemetry(),
+    val rateLimitCountdownSec: Int = 0,
+    val wsState: WsConnectionState = WsConnectionState.DISCONNECTED,
+    val allRows: List<ScannerRowState> = emptyList(),
+    val filteredRows: List<ScannerRowState> = emptyList(),
+    val filterCounts: Map<ScannerFilter, Int> = emptyMap(),
+    val earlyBullSpotlights: List<ScannerRowState> = emptyList(),
+    val earlyBearSpotlights: List<ScannerRowState> = emptyList(),
+    val transitionLog: List<StageTransitionEvent> = emptyList(),
+    val availableSymbols: List<ExchangeSymbolInfo> = emptyList(),
+    val selectedSymbolForDetail: String? = null,
+    val detailExtra: SymbolDetailExtra? = null,
+    val isDetailExtraLoading: Boolean = false,
+    val isPinDialogOpen: Boolean = false,
+    val isUniverseSheetOpen: Boolean = false,
+    val isSortSheetOpen: Boolean = false,
+    val isRuleHarvesterSheetOpen: Boolean = false,
+    val isTransitionLogExpanded: Boolean = false,
+    val targetVolPct: Double = ValtEngine.DEFAULT_TARGET_VOL_PCT,
+    val valtMoveMode: ValtMoveMode = ValtMoveMode.FULL_CANDLE,
+    val alertsEnabled: Boolean = true,
+    val cleanSignalsOnly: Boolean = true,
+    val bgScanEnabled: Boolean = false
+)
+
+class ScannerViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val SESSION_STALE_MS = 15 * 60_000L
+        private const val MAX_TRANSITION_LOG = 100
+        private const val MAX_CHART_KLINES = 50
+
+        internal fun applyPriceTickToRow(
+            existingRow: ScannerRowState,
+            newPrice: Double,
+            newQuoteVolume24h: Double = 0.0
+        ): ScannerRowState? {
+            val priceChanged = newPrice > 0.0 && existingRow.livePrice != newPrice
+            if (!priceChanged) return null
+
+            val updatedCard7 = if (existingRow.activeCandleOpen > 0.0) {
+                val newDeltaPct = ((newPrice - existingRow.activeCandleOpen) / existingRow.activeCandleOpen) * 100.0
+                existingRow.card7.copy(priceDeltaPct = newDeltaPct)
+            } else {
+                existingRow.card7
+            }
+            val updatedVol = if (newQuoteVolume24h > 0.0) newQuoteVolume24h else existingRow.quoteVolume24h
+            val updatedKlines = if (existingRow.recentKlines.isNotEmpty()) {
+                val last = existingRow.recentKlines.last()
+                val updatedLast = last.copy(
+                    close = newPrice,
+                    high = maxOf(last.high, newPrice),
+                    low = minOf(last.low, newPrice)
+                )
+                existingRow.recentKlines.dropLast(1) + updatedLast
+            } else {
+                existingRow.recentKlines
+            }
+            return existingRow.copy(
+                livePrice = newPrice,
+                quoteVolume24h = updatedVol,
+                card7 = updatedCard7,
+                recentKlines = updatedKlines
+            )
+        }
+    }
+
+    private val prefs = ScannerPreferences(application)
+    private val alertNotifier = SignalAlertNotifier(application)
+    private val client = BinanceFuturesClient()
+    private val rateLimiter = client.rateLimiter
+    private val wsClient = BinanceMarkPriceWsClient(scope = viewModelScope)
+    private val sessions = ConcurrentHashMap<String, SymbolSession>()
+    private val rowCache = ConcurrentHashMap<String, ScannerRowState>()
+    private val latestWsTicks = ConcurrentHashMap<String, MarkPriceWsTick>()
+    private val latestLastPrices = ConcurrentHashMap<String, Double>()
+    private val hysteresisTracker = StageHysteresisTracker()
+    private val alertTracker = SignalAlertNotifier.TransitionAlertTracker()
+    private val telemetryHistoryBuffer = TelemetryHistoryBuffer()
+    private val ruleEvaluator = RuleEvaluator()
+    private val ruleStore = RuleStore(application)
+    private val ruleEventRecorder = RuleEventRecorder(application)
+    private val paperBotEngine = PaperBotEngine(application, client.exchangeInfoCache)
+    private val ruleCompiler = LiteRtRuleCompiler(application)
+
+    private var scanJob: Job? = null
+    private var detailExtraJob: Job? = null
+
+    val rules: StateFlow<List<TelemetryRule>> = ruleStore.rules
+    val recordedEvents: StateFlow<List<RecordedRuleEvent>> = ruleEventRecorder.recordedEvents
+    val trackedOutcomes: StateFlow<List<TrackedOutcomeEvent>> = ruleEventRecorder.trackedOutcomes
+    val openPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.openPositions
+    val closedPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.closedPositions
+    val paperEquityUsd: StateFlow<Double> = paperBotEngine.virtualEquityUsd
+    val compilerStatus: StateFlow<RuleCompilerStatus> = ruleCompiler.status
+
+    private val _compiledDraftRule = MutableStateFlow<RuleCompileResult.Success?>(null)
+    val compiledDraftRule: StateFlow<RuleCompileResult.Success?> = _compiledDraftRule.asStateFlow()
+
+    private val _compilerError = MutableStateFlow<String?>(null)
+    val compilerError: StateFlow<String?> = _compilerError.asStateFlow()
+
+    private val _uiState = MutableStateFlow(
+        run {
+            val supported = Timeframe.entries.map { it.apiValue }
+            val initialTf = prefs.getTimeframe().let { tf ->
+                supported.firstOrNull { it.equals(tf, ignoreCase = true) } ?: Timeframe.TF_5M.apiValue
+            }
+            ScannerUiState(
+                timeframe = initialTf,
+                preset = prefs.getPreset(),
+                cadence = prefs.getCadence(),
+                pinnedSymbols = prefs.getPinnedSymbols(),
+                targetVolPct = prefs.getTargetVolPct(initialTf),
+                valtMoveMode = prefs.getValtMoveMode(),
+                alertsEnabled = prefs.isAlertsEnabled(),
+                cleanSignalsOnly = prefs.getCleanSignalsOnly(),
+                bgScanEnabled = prefs.isBgScanEnabled()
+            )
+        }
+    )
+    val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
+
+    init {
+        alertNotifier.ensureChannel()
+        observeRateLimiter()
+        observeWebSocketPrices()
+        observeForegroundServiceState()
+        wsClient.start()
+        startCadenceTimerLoop()
+        if (_uiState.value.bgScanEnabled) {
+            val started = ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = _uiState.value.timeframe,
+                cadenceLabel = _uiState.value.cadence.label
+            )
+            if (!started) {
+                prefs.setBgScanEnabled(false)
+                _uiState.update { it.copy(bgScanEnabled = false) }
+            }
+        }
+        triggerScanNow()
+    }
+
+    private fun observeForegroundServiceState() {
+        viewModelScope.launch {
+            ScannerForegroundService.isRunning.collect { running ->
+                if (!running && !prefs.isBgScanEnabled() && _uiState.value.bgScanEnabled) {
+                    _uiState.update { it.copy(bgScanEnabled = false) }
+                }
+            }
+        }
+    }
+
+    private fun observeWebSocketPrices() {
+        viewModelScope.launch {
+            wsClient.connectionState.collect { wsState ->
+                _uiState.update { it.copy(wsState = wsState) }
+            }
+        }
+        viewModelScope.launch {
+            wsClient.marketBatchFlow.collect { batch ->
+                when (batch) {
+                    is MarketWsBatch.MarkPrices -> applyLiveMarkPriceTicks(batch.ticks)
+                    is MarketWsBatch.MiniTickers -> applyLiveMiniTickerTicks(batch.ticks)
+                }
+            }
+        }
+    }
+
+    private fun applyLiveMarkPriceTicks(ticks: List<MarkPriceWsTick>) {
+        val updatedSymbols = HashSet<String>()
+        val dueOutcomePrices = ArrayList<Pair<String, Double>>()
+        val openBotUpdates = ArrayList<Triple<String, Double, MarkPriceWsTick>>()
+        val nowMs = System.currentTimeMillis()
+        for (tick in ticks) {
+            val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
+            val hasDueOutcome = ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)
+            if (!rowCache.containsKey(tick.symbol) &&
+                !sessions.containsKey(tick.symbol) &&
+                !hasOpenBot &&
+                !hasDueOutcome
+            ) {
+                continue
+            }
+            latestWsTicks[tick.symbol] = tick
+            val effectivePrice = latestLastPrices[tick.symbol]?.takeIf { it > 0.0 } ?: tick.markPrice
+            sessions[tick.symbol]?.let { session ->
+                session.livePrice = effectivePrice
+                session.premiumIndex = tick.toPremiumIndexResponse()
+            }
+            if (effectivePrice > 0.0 && hasDueOutcome) {
+                dueOutcomePrices.add(tick.symbol to effectivePrice)
+            }
+            if (effectivePrice > 0.0 && hasOpenBot) {
+                openBotUpdates.add(Triple(tick.symbol, effectivePrice, tick))
+            }
+            if (updateCachedRowPrice(tick.symbol, effectivePrice)) {
+                updatedSymbols.add(tick.symbol)
+            }
+        }
+        if (dueOutcomePrices.isNotEmpty() || openBotUpdates.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                for ((sym, price) in dueOutcomePrices) {
+                    ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
+                }
+                for ((sym, price, tick) in openBotUpdates) {
+                    paperBotEngine.onLivePriceTick(
+                        symbol = sym,
+                        livePrice = price,
+                        nowMs = nowMs,
+                        lastFundingRate = tick.lastFundingRate,
+                        nextFundingTimeMs = tick.nextFundingTimeMs
+                    )
+                }
+            }
+        }
+        if (updatedSymbols.isNotEmpty()) {
+            emitInPlacePriceUpdates(updatedSymbols)
+        }
+    }
+
+    private fun applyLiveMiniTickerTicks(ticks: List<MiniTickerWsTick>) {
+        val updatedSymbols = HashSet<String>()
+        val dueOutcomePrices = ArrayList<Pair<String, Double>>()
+        val openBotPrices = ArrayList<Pair<String, Double>>()
+        val nowMs = System.currentTimeMillis()
+        for (tick in ticks) {
+            val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
+            val hasDueOutcome = ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)
+            if (!rowCache.containsKey(tick.symbol) &&
+                !sessions.containsKey(tick.symbol) &&
+                !hasOpenBot &&
+                !hasDueOutcome
+            ) {
+                continue
+            }
+            latestLastPrices[tick.symbol] = tick.lastPrice
+            sessions[tick.symbol]?.let { session ->
+                session.livePrice = tick.lastPrice
+                if (tick.quoteVolume24h > 0.0) {
+                    session.quoteVolume24h = tick.quoteVolume24h
+                }
+            }
+            if (tick.lastPrice > 0.0 && hasDueOutcome) {
+                dueOutcomePrices.add(tick.symbol to tick.lastPrice)
+            }
+            if (tick.lastPrice > 0.0 && hasOpenBot) {
+                openBotPrices.add(tick.symbol to tick.lastPrice)
+            }
+            if (updateCachedRowPrice(tick.symbol, tick.lastPrice, tick.quoteVolume24h)) {
+                updatedSymbols.add(tick.symbol)
+            }
+        }
+        if (dueOutcomePrices.isNotEmpty() || openBotPrices.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                for ((sym, price) in dueOutcomePrices) {
+                    ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
+                }
+                for ((sym, price) in openBotPrices) {
+                    val (fundingRate, nextFundingTimeMs) = resolveFundingContext(sym)
+                    paperBotEngine.onLivePriceTick(
+                        symbol = sym,
+                        livePrice = price,
+                        nowMs = nowMs,
+                        lastFundingRate = fundingRate,
+                        nextFundingTimeMs = nextFundingTimeMs
+                    )
+                }
+            }
+        }
+        if (updatedSymbols.isNotEmpty()) {
+            emitInPlacePriceUpdates(updatedSymbols)
+        }
+    }
+
+    private fun resolveFundingContext(symbol: String): Pair<Double?, Long?> {
+        val wsTick = latestWsTicks[symbol]
+        if (wsTick != null) {
+            return wsTick.lastFundingRate to wsTick.nextFundingTimeMs
+        }
+        val prem = sessions[symbol]?.premiumIndex
+        if (prem != null && prem.nextFundingTime > 0L) {
+            val rate = prem.lastFundingRate.toDoubleOrNull()?.takeIf { it.isFinite() }
+            return rate to prem.nextFundingTime
+        }
+        return null to null
+    }
+
+    private fun updateCachedRowPrice(
+        symbol: String,
+        newPrice: Double,
+        newQuoteVolume24h: Double = 0.0
+    ): Boolean {
+        val existingRow = rowCache[symbol] ?: return false
+        val updatedRow = applyPriceTickToRow(
+            existingRow = existingRow,
+            newPrice = newPrice,
+            newQuoteVolume24h = newQuoteVolume24h
+        ) ?: return false
+        rowCache[symbol] = updatedRow
+        return true
+    }
+
+    private fun emitInPlacePriceUpdates(updatedSymbols: Set<String>) {
+        _uiState.update { state ->
+            val updatedAll = state.allRows.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            val mappedFiltered = state.filteredRows.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            val updatedFiltered = if (state.sortColumn == SortColumn.PRICE) {
+                sortRows(mappedFiltered, SortColumn.PRICE, state.sortAscending)
+            } else {
+                mappedFiltered
+            }
+            val updatedBullSpotlights = state.earlyBullSpotlights.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            val updatedBearSpotlights = state.earlyBearSpotlights.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            state.copy(
+                allRows = updatedAll,
+                filteredRows = updatedFiltered,
+                earlyBullSpotlights = updatedBullSpotlights,
+                earlyBearSpotlights = updatedBearSpotlights
+            )
+        }
+    }
+
+    private fun observeRateLimiter() {
+        viewModelScope.launch {
+            rateLimiter.telemetry.collect { telemetry ->
+                val remainingSec = computePauseRemainingSec(telemetry)
+                _uiState.update { state ->
+                    state.copy(
+                        rateLimit = telemetry,
+                        rateLimitCountdownSec = remainingSec
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startCadenceTimerLoop() {
+        viewModelScope.launch {
+            while (true) {
+                delay(1_000L)
+                rateLimiter.checkAndResetRolloverIfElapsed()
+                val telemetry = rateLimiter.telemetry.value
+                val pauseSec = computePauseRemainingSec(telemetry)
+                val current = _uiState.value
+
+                val nextCountdown = if (!current.isScanning &&
+                    current.cadence != ScanCadence.MANUAL &&
+                    pauseSec == 0
+                ) {
+                    if (current.nextScanCountdownSec <= 1) {
+                        triggerScanNow()
+                        current.cadence.seconds
+                    } else {
+                        current.nextScanCountdownSec - 1
+                    }
+                } else {
+                    current.nextScanCountdownSec
+                }
+
+                _uiState.update { state ->
+                    state.copy(
+                        rateLimit = telemetry,
+                        rateLimitCountdownSec = pauseSec,
+                        nextScanCountdownSec = nextCountdown
+                    )
+                }
+            }
+        }
+    }
+
+    private fun computePauseRemainingSec(telemetry: RateLimitTelemetry): Int {
+        if (telemetry.state != LimiterState.GLOBAL_PAUSE && telemetry.state != LimiterState.BACKOFF) {
+            return 0
+        }
+        val diffMs = telemetry.pauseUntilMs - System.currentTimeMillis()
+        return if (diffMs <= 0L) 0 else ((diffMs + 999L) / 1_000L).toInt()
+    }
+
+    fun triggerScanNow() {
+        if (scanJob?.isActive == true) return
+        val tl = rateLimiter.telemetry.value
+        if ((tl.state == LimiterState.GLOBAL_PAUSE || tl.state == LimiterState.BACKOFF) &&
+            System.currentTimeMillis() < tl.pauseUntilMs
+        ) {
+            return
+        }
+        launchScanCycle()
+    }
+
+    fun selectTimeframe(newTimeframe: String) {
+        val supported = Timeframe.entries.map { it.apiValue }
+        val canonicalTf = supported.firstOrNull { it.equals(newTimeframe, ignoreCase = true) } ?: return
+        if (_uiState.value.timeframe == canonicalTf) return
+
+        prefs.setTimeframe(canonicalTf)
+        scanJob?.cancel()
+        sessions.values.forEach { it.clearForTimeframeSwitch(canonicalTf) }
+        rowCache.clear()
+
+        _uiState.update { state ->
+            state.copy(
+                timeframe = canonicalTf,
+                targetVolPct = prefs.getTargetVolPct(canonicalTf),
+                isScanning = false,
+                scanProgressCompleted = 0,
+                scanProgressTotal = 0,
+                allRows = emptyList(),
+                filteredRows = emptyList(),
+                filterCounts = emptyMap(),
+                earlyBullSpotlights = emptyList(),
+                earlyBearSpotlights = emptyList()
+            )
+        }
+        if (_uiState.value.bgScanEnabled) {
+            ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = canonicalTf,
+                cadenceLabel = _uiState.value.cadence.label
+            )
+        }
+        launchScanCycle()
+    }
+
+    fun setUniverseSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isUniverseSheetOpen = open) }
+    }
+
+    fun setSortSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isSortSheetOpen = open) }
+    }
+
+    fun selectPreset(preset: UniversePreset) {
+        if (_uiState.value.preset == preset) {
+            _uiState.update { it.copy(isUniverseSheetOpen = false) }
+            return
+        }
+        prefs.setPreset(preset)
+        scanJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                preset = preset,
+                isUniverseSheetOpen = false,
+                isScanning = false
+            )
+        }
+        launchScanCycle()
+    }
+
+    fun selectCadence(cadence: ScanCadence) {
+        prefs.setCadence(cadence)
+        _uiState.update { state ->
+            state.copy(
+                cadence = cadence,
+                nextScanCountdownSec = if (cadence == ScanCadence.MANUAL) 0 else cadence.seconds
+            )
+        }
+        if (_uiState.value.bgScanEnabled) {
+            ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = _uiState.value.timeframe,
+                cadenceLabel = cadence.label
+            )
+        }
+    }
+
+    fun toggleAlertsEnabled() {
+        val next = !_uiState.value.alertsEnabled
+        prefs.setAlertsEnabled(next)
+        _uiState.update { it.copy(alertsEnabled = next) }
+    }
+
+    fun toggleCleanSignalsOnly() {
+        val next = !_uiState.value.cleanSignalsOnly
+        prefs.setCleanSignalsOnly(next)
+        _uiState.update { it.copy(cleanSignalsOnly = next) }
+    }
+
+    fun toggleBgScanEnabled() {
+        val next = !_uiState.value.bgScanEnabled
+        if (next) {
+            val state = _uiState.value
+            val started = ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = state.timeframe,
+                cadenceLabel = state.cadence.label
+            )
+            prefs.setBgScanEnabled(started)
+            _uiState.update { it.copy(bgScanEnabled = started) }
+        } else {
+            prefs.setBgScanEnabled(false)
+            ScannerForegroundService.stop(getApplication())
+            _uiState.update { it.copy(bgScanEnabled = false) }
+        }
+    }
+
+    fun selectFilter(filter: ScannerFilter) {
+        _uiState.update { state ->
+            val next = state.copy(selectedFilter = filter)
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun toggleSort(column: SortColumn) {
+        _uiState.update { state ->
+            val ascending = if (state.sortColumn == column) {
+                !state.sortAscending
+            } else {
+                when (column) {
+                    SortColumn.SYMBOL -> true
+                    else -> false
+                }
+            }
+            val next = state.copy(sortColumn = column, sortAscending = ascending)
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun selectSortFromSheet(column: SortColumn) {
+        _uiState.update { state ->
+            val ascending = if (state.sortColumn == column) {
+                !state.sortAscending
+            } else {
+                when (column) {
+                    SortColumn.SYMBOL -> true
+                    else -> false
+                }
+            }
+            val next = state.copy(
+                sortColumn = column,
+                sortAscending = ascending,
+                isSortSheetOpen = false
+            )
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun updateTargetVolPct(timeframe: String, value: Double) {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        val clamped = value.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
+        prefs.setTargetVolPct(canonicalTf, clamped)
+        recomputeAllRowsValt(
+            targetVolPct = if (_uiState.value.timeframe.equals(canonicalTf, ignoreCase = true)) clamped else _uiState.value.targetVolPct,
+            moveMode = _uiState.value.valtMoveMode
+        )
+    }
+
+    fun resetTargetVolPct(timeframe: String) {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        prefs.resetTargetVolPct(canonicalTf)
+        val restoredDefault = prefs.getTargetVolPct(canonicalTf)
+        recomputeAllRowsValt(
+            targetVolPct = if (_uiState.value.timeframe.equals(canonicalTf, ignoreCase = true)) restoredDefault else _uiState.value.targetVolPct,
+            moveMode = _uiState.value.valtMoveMode
+        )
+    }
+
+    fun selectValtMoveMode(mode: ValtMoveMode) {
+        if (_uiState.value.valtMoveMode == mode) return
+        prefs.setValtMoveMode(mode)
+        recomputeAllRowsValt(
+            targetVolPct = _uiState.value.targetVolPct,
+            moveMode = mode
+        )
+    }
+
+    private fun recomputeAllRowsValt(targetVolPct: Double, moveMode: ValtMoveMode) {
+        _uiState.update { state ->
+            val updatedRows = state.allRows.map { existing ->
+                val session = sessions[existing.symbol]
+                val newValt = if (session != null && session.klines.isNotEmpty()) {
+                    ValtEngine.evaluate(
+                        session = session,
+                        timeframe = existing.timeframe,
+                        targetVolPct = targetVolPct,
+                        moveMode = moveMode
+                    )
+                } else {
+                    val spec = ValtEngine.defaultSpecForTimeframe(existing.timeframe)
+                    val safeTarget = targetVolPct.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
+                    val newScale = (existing.valtState.rawIntensityYardstick / safeTarget).coerceIn(0.0, 1.0)
+                    existing.valtState.copy(
+                        moveMode = moveMode,
+                        targetVolPct = safeTarget,
+                        highIntensityPct = spec.highIntensityPct,
+                        volScaleFactor = newScale,
+                        isDeadMarket = newScale < 1.0,
+                        isHighIntensity = existing.valtState.rawIntensityYardstick >= spec.highIntensityPct
+                    )
+                }
+
+                val newFlags = ScannerEvaluator.computeWarningFlags(
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    stageOverride = existing.confirmedStage,
+                    valtState = newValt
+                )
+                val newCleanBull = ScannerEvaluator.evaluateCleanEarlyBull(
+                    confirmedStage = existing.confirmedStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt,
+                    timeframe = existing.timeframe
+                )
+                val newCleanBear = ScannerEvaluator.evaluateCleanEarlyBear(
+                    confirmedStage = existing.confirmedStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt,
+                    timeframe = existing.timeframe,
+                    confirmedBearSubStage = existing.confirmedBearSubStage
+                )
+                val newIsAPlusLong = ScannerEvaluator.evaluateAPlusLongSignal(
+                    confirmedStage = existing.confirmedStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt
+                )
+                val newIsAPlusShort = ScannerEvaluator.evaluateAPlusShortSignal(
+                    confirmedStage = existing.confirmedStage,
+                    confirmedBearSubStage = existing.confirmedBearSubStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt
+                )
+                val updated = existing.copy(
+                    valtState = newValt,
+                    warningFlags = newFlags,
+                    cleanBullChecklist = newCleanBull,
+                    cleanBearChecklist = newCleanBear,
+                    isAPlusLongSignal = newIsAPlusLong,
+                    isAPlusShortSignal = newIsAPlusShort
+                )
+                rowCache[existing.symbol] = updated
+                updated
+            }
+            recomputeDerivedLists(
+                state.copy(
+                    targetVolPct = targetVolPct,
+                    valtMoveMode = moveMode,
+                    allRows = updatedRows
+                )
+            )
+        }
+    }
+
+    fun togglePinSymbol(symbol: String) {
+        val currentPinned = _uiState.value.pinnedSymbols
+        val updatedPinned = if (symbol in currentPinned) {
+            currentPinned - symbol
+        } else {
+            currentPinned + symbol
+        }
+        prefs.setPinnedSymbols(updatedPinned)
+
+        rowCache[symbol]?.let { existing ->
+            rowCache[symbol] = existing.copy(isPinned = symbol in updatedPinned)
+        }
+
+        _uiState.update { state ->
+            val updatedRows = state.allRows.map { row ->
+                if (row.symbol == symbol) row.copy(isPinned = symbol in updatedPinned) else row
+            }
+            val next = state.copy(
+                pinnedSymbols = updatedPinned,
+                allRows = updatedRows
+            )
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun pinSymbolFromDialog(symbol: String) {
+        val clean = symbol.trim().uppercase()
+        if (clean.isEmpty()) return
+        val currentPinned = _uiState.value.pinnedSymbols
+        if (clean !in currentPinned) {
+            val updatedPinned = currentPinned + clean
+            prefs.setPinnedSymbols(updatedPinned)
+            _uiState.update { state ->
+                val updatedRows = state.allRows.map { row ->
+                    if (row.symbol == clean) row.copy(isPinned = true) else row
+                }
+                recomputeDerivedLists(
+                    state.copy(
+                        pinnedSymbols = updatedPinned,
+                        allRows = updatedRows,
+                        isPinDialogOpen = false
+                    )
+                )
+            }
+            if (scanJob?.isActive != true) {
+                launchScanCycle()
+            }
+        } else {
+            _uiState.update { it.copy(isPinDialogOpen = false) }
+        }
+    }
+
+    fun setPinDialogOpen(open: Boolean) {
+        _uiState.update { it.copy(isPinDialogOpen = open) }
+        if (open && _uiState.value.availableSymbols.isEmpty()) {
+            viewModelScope.launch {
+                runCatching { client.getPerpetualUsdtSymbols() }
+                    .onSuccess { symbols ->
+                        _uiState.update { it.copy(availableSymbols = symbols) }
+                    }
+            }
+        }
+    }
+
+    fun toggleTransitionLogExpanded() {
+        _uiState.update { it.copy(isTransitionLogExpanded = !it.isTransitionLogExpanded) }
+    }
+
+    fun clearTransitionLog() {
+        _uiState.update { it.copy(transitionLog = emptyList()) }
+    }
+
+    fun openSymbolDetail(symbol: String) {
+        _uiState.update {
+            it.copy(
+                selectedSymbolForDetail = symbol,
+                detailExtra = null,
+                isDetailExtraLoading = true
+            )
+        }
+        detailExtraJob?.cancel()
+        detailExtraJob = viewModelScope.launch {
+            val tf = _uiState.value.timeframe
+            val extra = runCatching { client.fetchDetailExtras(symbol, tf) }.getOrNull()
+            _uiState.update { state ->
+                if (state.selectedSymbolForDetail == symbol) {
+                    state.copy(detailExtra = extra, isDetailExtraLoading = false)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun closeSymbolDetail() {
+        detailExtraJob?.cancel()
+        _uiState.update {
+            it.copy(
+                selectedSymbolForDetail = null,
+                detailExtra = null,
+                isDetailExtraLoading = false
+            )
+        }
+    }
+
+    private fun launchScanCycle() {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            val tf = _uiState.value.timeframe
+            val preset = _uiState.value.preset
+            val pinned = _uiState.value.pinnedSymbols
+
+            _uiState.update {
+                it.copy(
+                    isScanning = true,
+                    scanProgressCompleted = 0,
+                    scanProgressTotal = 0,
+                    lastError = null
+                )
+            }
+
+            try {
+                val exchangeSymbols = client.getPerpetualUsdtSymbols()
+                val validSymbolSet = exchangeSymbols.map { it.symbol }.toHashSet()
+                val validPinned = pinned.filter { it in validSymbolSet }.sorted()
+
+                val tickerBySymbol: Map<String, Ticker24hrResponse>
+                val presetSymbols: List<String>
+
+                if (preset == UniversePreset.PINNED_ONLY) {
+                    tickerBySymbol = emptyMap()
+                    presetSymbols = emptyList()
+                } else {
+                    val tickers = client.fetchTickers24hr()
+                    tickerBySymbol = tickers.associateBy { it.symbol }
+                    val validTickers = tickers.filter { it.symbol in validSymbolSet }
+                    val premiumIndices = if (
+                        preset == UniversePreset.EXTREME_POS_FUNDING ||
+                        preset == UniversePreset.EXTREME_NEG_FUNDING
+                    ) {
+                        client.fetchAllPremiumIndex()
+                    } else {
+                        emptyList()
+                    }
+                    presetSymbols = UniverseResolver.resolvePresetSymbols(
+                        preset = preset,
+                        validTickers = validTickers,
+                        premiumIndices = premiumIndices
+                    )
+                }
+
+                val scanQueue = UniverseResolver.buildScanQueue(
+                    pinnedSymbols = pinned,
+                    validSymbolSet = validSymbolSet,
+                    presetSymbols = presetSymbols
+                )
+
+                _uiState.update {
+                    it.copy(
+                        availableSymbols = exchangeSymbols,
+                        scanProgressTotal = scanQueue.size
+                    )
+                }
+
+                // Prune stale unpinned sessions (> 15 minutes unseen)
+                val nowCutoff = System.currentTimeMillis() - SESSION_STALE_MS
+                val staleKeys = sessions.entries
+                    .filter { (sym, sess) -> sym !in validPinned && sess.lastSeenMs < nowCutoff }
+                    .map { it.key }
+                staleKeys.forEach { sym ->
+                    sessions.remove(sym)
+                    rowCache.remove(sym)
+                }
+
+                // Remove unpinned rows not in active scanQueue from visible list at cycle start?
+                // Keep existing rows while updating, then trim rows outside scanQueue at completion.
+                var completed = 0
+                val progressLock = Any()
+
+                coroutineScope {
+                    val jobs = scanQueue.map { sym ->
+                        launch {
+                            rateLimiter.withSymbolSlot {
+                                val stagger = rateLimiter.interSymbolStaggerMs()
+                                if (stagger > 0L) delay(stagger)
+
+                                val ticker = tickerBySymbol[sym]
+                                scanSingleSymbol(
+                                    symbol = sym,
+                                    timeframe = tf,
+                                    ticker = ticker,
+                                    isPinned = sym in _uiState.value.pinnedSymbols
+                                )
+                            }
+                            synchronized(progressLock) {
+                                completed++
+                            }
+                            _uiState.update { state ->
+                                val activeRows = scanQueue.mapNotNull { rowCache[it] }
+                                val next = state.copy(
+                                    scanProgressCompleted = completed,
+                                    allRows = activeRows
+                                )
+                                recomputeDerivedLists(next)
+                            }
+                        }
+                    }
+                    jobs.forEach { it.join() }
+                }
+
+                val finalQueueSet = scanQueue.toHashSet()
+                rowCache.keys.filter { it !in finalQueueSet }.forEach { rowCache.remove(it) }
+
+                val completedAt = System.currentTimeMillis()
+                val finalRows = scanQueue.mapNotNull { rowCache[it] }
+                _uiState.update { state ->
+                    val cadenceSec = state.cadence.seconds
+                    recomputeDerivedLists(
+                        state.copy(
+                            isScanning = false,
+                            lastScanCompletedAtMs = completedAt,
+                            nextScanCountdownSec = if (state.cadence == ScanCadence.MANUAL) 0 else cadenceSec,
+                            allRows = finalRows
+                        )
+                    )
+                }
+                withContext(Dispatchers.IO) {
+                    evaluateTelemetryRulesForBatch(finalRows)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update { state ->
+                    val cadenceSec = state.cadence.seconds
+                    state.copy(
+                        isScanning = false,
+                        lastError = t.message ?: "Scan error",
+                        nextScanCountdownSec = if (state.cadence == ScanCadence.MANUAL) 0 else cadenceSec
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun scanSingleSymbol(
+        symbol: String,
+        timeframe: String,
+        ticker: Ticker24hrResponse?,
+        isPinned: Boolean
+    ) {
+        val bundle = runCatching { client.fetchSymbolTelemetry(symbol, timeframe) }.getOrNull() ?: return
+        val nowMs = System.currentTimeMillis()
+        val wsTick = latestWsTicks[symbol]
+        val liveLastPrice = latestLastPrices[symbol]
+        val livePrice = liveLastPrice?.takeIf { it > 0.0 }
+            ?: wsTick?.markPrice?.takeIf { it > 0.0 }
+            ?: ticker?.lastPriceDouble?.takeIf { it > 0.0 }
+            ?: bundle.premiumIndex?.markPriceDouble?.takeIf { it > 0.0 }
+            ?: bundle.klines.lastOrNull()?.close
+            ?: 0.0
+        val effectivePremium = wsTick?.toPremiumIndexResponse() ?: bundle.premiumIndex
+
+        val session = sessions.getOrPut(symbol) { SymbolSession(symbol) }
+        session.updateTelemetry(
+            timeframe = timeframe,
+            livePrice = livePrice,
+            quoteVolume24h = ticker?.quoteVolumeDouble ?: session.quoteVolume24h,
+            priceChange24hPct = ticker?.priceChangePercentDouble ?: session.priceChange24hPct,
+            premiumIndex = effectivePremium,
+            openInterestHist = bundle.openInterestHist,
+            globalLongShort = bundle.globalLongShort,
+            topTraderPosition = bundle.topTraderPosition,
+            klines = bundle.klines,
+            nowMs = nowMs
+        )
+
+        // Run exact PerpRadar V5 engines in order
+        val smpeState = SmpeEngine.evaluate(session, nowMs)
+        val ofState = OrderFlowWyckoffEngine.evaluate(session, timeframe)
+        OiFlowRegimeEngine.seedAndAppendLiveSnapshot(
+            session = session,
+            liveOi = bundle.liveOpenInterest?.openInterestDouble,
+            nowMs = nowMs
+        )
+        val oiState = OiFlowRegimeEngine.evaluate(
+            session = session,
+            timeframe = timeframe,
+            smpeState = smpeState,
+            ofState = ofState,
+            nowMs = nowMs
+        )
+        val card8 = FlowConsensusEngine.evaluate(
+            session = session,
+            smpeState = smpeState,
+            oiState = oiState,
+            ofState = ofState,
+            timeframe = timeframe
+        )
+        val currentState = _uiState.value
+        val targetVolPct = prefs.getTargetVolPct(timeframe)
+        val valtState = ValtEngine.evaluate(
+            session = session,
+            timeframe = timeframe,
+            targetVolPct = targetVolPct,
+            moveMode = currentState.valtMoveMode
+        )
+
+        val (row, transition) = ScannerEvaluator.buildRowState(
+            symbol = symbol,
+            timeframe = timeframe,
+            livePrice = livePrice,
+            activeCandleOpen = session.activeCandleOpen,
+            priceChange24hPct = session.priceChange24hPct,
+            quoteVolume24h = session.quoteVolume24h,
+            isPinned = isPinned,
+            card3 = smpeState,
+            card6 = oiState,
+            card7 = ofState,
+            card8 = card8,
+            valtState = valtState,
+            recentKlines = session.klines.takeLast(MAX_CHART_KLINES),
+            hysteresisTracker = hysteresisTracker,
+            nowMs = nowMs
+        )
+
+        val previousRow = rowCache[symbol]
+        rowCache[symbol] = row
+        val uiSnapshot = _uiState.value
+        val alertEvent = if (previousRow == null && transition == null) {
+            alertTracker.markBaselineIfAlreadyClean(row)
+            null
+        } else {
+            alertTracker.evaluateAlertEvent(
+                transition = transition,
+                row = row,
+                alertsEnabled = uiSnapshot.alertsEnabled,
+                cleanSignalsOnly = uiSnapshot.cleanSignalsOnly
+            )
+        }
+        if (alertEvent != null) {
+            alertNotifier.notifyTransition(alertEvent, row)
+        }
+        if (transition != null) {
+            _uiState.update { state ->
+                val updatedLog = (listOf(transition) + state.transitionLog).take(MAX_TRANSITION_LOG)
+                state.copy(transitionLog = updatedLog)
+            }
+        }
+    }
+
+
+
+    private fun recomputeDerivedLists(state: ScannerUiState): ScannerUiState {
+        val rows = state.allRows
+
+        val counts = ScannerFilter.entries.associateWith { filter ->
+            rows.count { matchesFilter(it, filter) }
+        }
+
+        val filtered = rows.filter { matchesFilter(it, state.selectedFilter) }
+        val sorted = sortRows(filtered, state.sortColumn, state.sortAscending)
+
+        val bullSpotlights = rows
+            .filter { it.confirmedStage == "EARLY BULL" && !it.valtState.isDeadMarket }
+            .sortedWith(
+                compareByDescending<ScannerRowState> { it.cleanBullChecklist.isClean }
+                    .thenByDescending { it.card8.tradeabilityScore }
+                    .thenByDescending { it.card8.structuralDirectionScore }
+            )
+
+        val bearSpotlights = rows
+            .filter {
+                it.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
+                    it.confirmedBearSubStage == BearSubStage.EARLY_BEAR &&
+                    !it.valtState.isDeadMarket
+            }
+            .sortedWith(
+                compareByDescending<ScannerRowState> { it.cleanBearChecklist.isClean }
+                    .thenByDescending { it.card8.tradeabilityScore }
+                    .thenBy { it.card8.structuralDirectionScore }
+            )
+
+        return state.copy(
+            filteredRows = sorted,
+            filterCounts = counts,
+            earlyBullSpotlights = bullSpotlights,
+            earlyBearSpotlights = bearSpotlights
+        )
+    }
+
+    private fun matchesFilter(row: ScannerRowState, filter: ScannerFilter): Boolean = when (filter) {
+        ScannerFilter.ALL -> true
+        ScannerFilter.PINNED_ONLY -> row.isPinned
+        ScannerFilter.VOL_ACTIVE -> ScannerEvaluator.isValtVolatilityGatePassed(row.valtState, row.timeframe)
+        ScannerFilter.EARLY_BULL_ONLY -> row.confirmedStage == "EARLY BULL"
+        ScannerFilter.CLEAN_EARLY_BULL -> !row.valtState.isDeadMarket && row.cleanBullChecklist.isClean
+        ScannerFilter.A_PLUS_LONG -> row.isAPlusLongSignal
+        ScannerFilter.NEAR_EARLY_BULL -> row.isNearEarlyBull
+        ScannerFilter.EARLY_BEAR_ONLY ->
+            row.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
+                row.card8.crowdingRiskScore < 40
+        ScannerFilter.CLEAN_EARLY_BEAR -> !row.valtState.isDeadMarket && row.cleanBearChecklist.isClean
+        ScannerFilter.A_PLUS_SHORT -> row.isAPlusShortSignal
+        ScannerFilter.HIGH_TRADEABILITY -> row.card8.tradeabilityScore >= 61
+    }
+
+    private fun sortRows(
+        rows: List<ScannerRowState>,
+        column: SortColumn,
+        ascending: Boolean
+    ): List<ScannerRowState> {
+        val comparator = when (column) {
+            SortColumn.PIN -> compareBy<ScannerRowState> { it.isPinned }
+                .thenBy { it.card8.tradeabilityScore }
+            SortColumn.SYMBOL -> compareBy<ScannerRowState> { it.symbol }
+            SortColumn.PRICE -> compareBy<ScannerRowState> { it.livePrice }
+            SortColumn.STAGE -> compareBy<ScannerRowState> { stageSortRank(it) }
+                .thenBy { it.card8.tradeabilityScore }
+            SortColumn.STRUCT -> compareBy<ScannerRowState> { it.card8.structuralDirectionScore }
+            SortColumn.TACT -> compareBy<ScannerRowState> { it.card8.tacticalDirectionScore }
+            SortColumn.INV -> compareBy<ScannerRowState> { it.card8.inventoryScore }
+            SortColumn.CROWD -> compareBy<ScannerRowState> { it.card8.crowdingRiskScore }
+            SortColumn.TRADE -> compareBy<ScannerRowState> { it.card8.tradeabilityScore }
+            SortColumn.VALT_VOL_SCALE -> compareBy<ScannerRowState> { it.valtState.volScaleFactor }
+                .thenBy { it.valtState.rawIntensityYardstick }
+            SortColumn.OI_DELTA -> compareBy<ScannerRowState> { it.card6.oiDeltaPercent }
+            SortColumn.EFFORT -> compareBy<ScannerRowState> { it.card7.debugState.effortRatio }
+        }
+        return if (ascending) rows.sortedWith(comparator) else rows.sortedWith(comparator.reversed())
+    }
+
+    private fun stageSortRank(row: ScannerRowState): Int = when (row.confirmedStage) {
+        "EARLY BULL" -> 8
+        "ESTABLISHED BULL" -> 7
+        "EARLY / ESTABLISHED BEAR" -> if (row.confirmedBearSubStage == BearSubStage.EARLY_BEAR) 6 else 5
+        "LATE-STAGE BULL" -> 4
+        "LATE-STAGE BEAR / SQUEEZE RISK" -> 3
+        "DISTRIBUTION" -> 2
+        "BULL EXHAUSTION" -> 1
+        else -> 0
+    }
+
+    fun toggleRule(ruleId: String) {
+        ruleStore.toggleRule(ruleId)
+    }
+
+    fun deleteRule(ruleId: String) {
+        ruleStore.deleteRule(ruleId)
+    }
+
+    fun openRuleHarvesterSheet() {
+        _uiState.update { it.copy(isRuleHarvesterSheetOpen = true) }
+    }
+
+    fun closeRuleHarvesterSheet() {
+        _uiState.update { it.copy(isRuleHarvesterSheetOpen = false) }
+    }
+
+    fun resetDefaultRules() {
+        ruleStore.resetDefaults()
+    }
+
+    fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
+
+    fun closePaperPosition(positionId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val sym = paperBotEngine.openPositions.value.firstOrNull { it.id == positionId }?.symbol
+            val (fundingRate, nextFundingTimeMs) = if (sym != null) resolveFundingContext(sym) else (null to null)
+            paperBotEngine.closePositionManually(
+                positionId = positionId,
+                lastFundingRate = fundingRate,
+                nextFundingTimeMs = nextFundingTimeMs
+            )
+        }
+    }
+
+    fun resetPaperAccount() {
+        viewModelScope.launch(Dispatchers.IO) {
+            paperBotEngine.resetPaperAccount()
+        }
+    }
+
+    fun compileRuleFromPrompt(prompt: String) {
+        viewModelScope.launch {
+            _compilerError.value = null
+            when (val result = ruleCompiler.compilePrompt(prompt)) {
+                is RuleCompileResult.Success -> {
+                    _compiledDraftRule.value = result
+                    _compilerError.value = null
+                }
+                is RuleCompileResult.Failure -> {
+                    _compiledDraftRule.value = null
+                    _compilerError.value = result.reason
+                }
+            }
+        }
+    }
+
+    fun loadDraftRuleFromJson(rawJson: String) {
+        ruleCompiler.clearLastError()
+        when (val result = ruleCompiler.parseAndValidateRuleJson(rawJson, CompilerBackendMode.DETERMINISTIC_FALLBACK)) {
+            is RuleCompileResult.Success -> {
+                _compiledDraftRule.value = result
+                _compilerError.value = null
+            }
+            is RuleCompileResult.Failure -> {
+                _compiledDraftRule.value = null
+                _compilerError.value = result.reason
+            }
+        }
+    }
+
+    fun confirmSaveCompiledRule() {
+        val draft = _compiledDraftRule.value ?: return
+        ruleStore.upsertRule(draft.rule)
+        _compiledDraftRule.value = null
+        _compilerError.value = null
+        ruleCompiler.clearLastError()
+    }
+
+    fun discardCompiledRule() {
+        _compiledDraftRule.value = null
+        _compilerError.value = null
+        ruleCompiler.clearLastError()
+    }
+
+    private fun evaluateTelemetryRulesForBatch(rows: List<ScannerRowState>) {
+        if (rows.isEmpty()) return
+        val allRules = ruleStore.rules.value
+        val enabledRules = allRules.filter { it.enabled }
+        val alertsEnabled = _uiState.value.alertsEnabled
+
+        for (row in rows) {
+            telemetryHistoryBuffer.record(row)
+            val history = telemetryHistoryBuffer.history(row.symbol, row.timeframe)
+
+            val (fundingRate, nextFundingTimeMs) = resolveFundingContext(row.symbol)
+            paperBotEngine.evaluateScanCycleForRow(
+                row = row,
+                historySnapshots = history,
+                rules = allRules,
+                ruleEvaluator = ruleEvaluator,
+                lastFundingRate = fundingRate,
+                nextFundingTimeMs = nextFundingTimeMs
+            )
+
+            if (enabledRules.isEmpty()) continue
+            for (rule in enabledRules) {
+                val result = ruleEvaluator.evaluate(rule, history)
+                if (!result.matched || result.suppressedByCooldown) continue
+
+                val summaryText = result.matchedConditionsSummary.joinToString(" • ")
+                for (action in result.actionsToTrigger) {
+                    when (action) {
+                        is AlertAction -> {
+                            if (alertsEnabled) {
+                                alertNotifier.notifyRuleAlert(
+                                    ruleTitle = action.title,
+                                    priority = action.priority,
+                                    row = row,
+                                    summary = summaryText
+                                )
+                            }
+                        }
+                        is RecordEventAction -> {
+                            ruleEventRecorder.recordSnapshotEvent(
+                                rule = rule,
+                                action = action,
+                                historySnapshots = history,
+                                matchedConditionsSummary = result.matchedConditionsSummary
+                            )
+                        }
+                        is TagEventAction -> {
+                            ruleEventRecorder.registerOutcomeTag(
+                                rule = rule,
+                                action = action,
+                                currentRow = row
+                            )
+                        }
+                        is PaperBotAction -> {
+                            paperBotEngine.openPosition(
+                                rule = rule,
+                                action = action,
+                                currentRow = row
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        wsClient.stop()
+        scanJob?.cancel()
+        detailExtraJob?.cancel()
+    }
+}

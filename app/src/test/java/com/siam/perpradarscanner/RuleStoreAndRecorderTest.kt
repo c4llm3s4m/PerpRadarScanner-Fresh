@@ -1,0 +1,706 @@
+package com.siam.perpradarscanner
+
+import com.siam.perpradarscanner.data.model.BearSubStage
+import com.siam.perpradarscanner.data.model.Card3SmpeState
+import com.siam.perpradarscanner.data.model.Card6OiFlowRegimeState
+import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
+import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
+import com.siam.perpradarscanner.data.model.CleanGateChecklist
+import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.ValtVolatilityState
+import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.BooleanCondition
+import com.siam.perpradarscanner.data.rule.BooleanField
+import com.siam.perpradarscanner.data.rule.BooleanOp
+import com.siam.perpradarscanner.data.rule.ConditionGroup
+import com.siam.perpradarscanner.data.rule.EnumCondition
+import com.siam.perpradarscanner.data.rule.EnumField
+import com.siam.perpradarscanner.data.rule.EnumOp
+import com.siam.perpradarscanner.data.rule.NumericCondition
+import com.siam.perpradarscanner.data.rule.NumericField
+import com.siam.perpradarscanner.data.rule.NumericOp
+import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.RecordEventAction
+import com.siam.perpradarscanner.data.rule.RuleEventRecorder
+import com.siam.perpradarscanner.data.rule.RuleJson
+import com.siam.perpradarscanner.data.rule.RuleStore
+import com.siam.perpradarscanner.data.model.WarningFlag
+import com.siam.perpradarscanner.data.rule.TagEventAction
+import com.siam.perpradarscanner.data.rule.TelemetryExtractor
+import com.siam.perpradarscanner.data.rule.TelemetryRule
+import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class RuleStoreAndRecorderTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun sampleRow(
+        symbol: String = "SOLUSDT",
+        timeframe: String = "5m",
+        livePrice: Double = 100.0,
+        updatedAtMs: Long = 1_000_000L
+    ): ScannerRowState = ScannerRowState(
+        symbol = symbol,
+        timeframe = timeframe,
+        livePrice = livePrice,
+        activeCandleOpen = 99.0,
+        priceChange24hPct = 21.5,
+        quoteVolume24h = 500_000_000.0,
+        isPinned = false,
+        card3 = Card3SmpeState(capitalRatio = 1.4),
+        card6 = Card6OiFlowRegimeState(
+            activeRegime = "NEW LONGS",
+            oiDeltaPercent = 1.25,
+            oiDelta20Pct = 2.6,
+            oiRegime20 = "NEW LONG EXPANSION"
+        ),
+        card7 = Card7OrderFlowRegimeState(
+            activeRegime = "EXPANSIVE BUYING",
+            deltaPct = 14.0,
+            debugState = WyckoffDebugState(effortRatio = 1.55)
+        ),
+        card8 = Card8FlowConsensusState(
+            structuralDirectionScore = 84,
+            tacticalDirectionScore = 76,
+            inventoryScore = 78,
+            crowdingRiskScore = 24,
+            tradeabilityScore = 86,
+            tradeabilityTier = "PREMIUM",
+            campaignStage = "EARLY BULL"
+        ),
+        valtState = ValtVolatilityState(
+            volScaleFactor = 1.0,
+            rawIntensityYardstick = 1.8,
+            latestRawMovePct = 1.2,
+            isDeadMarket = false
+        ),
+        confirmedStage = "EARLY BULL",
+        confirmedBearSubStage = BearSubStage.NONE,
+        pendingStage = null,
+        pendingBearSubStage = null,
+        pendingCount = 0,
+        warningFlags = emptyList(),
+        isChoppy = false,
+        cleanBullChecklist = CleanGateChecklist(isClean = true),
+        cleanBearChecklist = CleanGateChecklist(isClean = false),
+        isAPlusLongSignal = true,
+        isAPlusShortSignal = false,
+        isNearEarlyBull = false,
+        updatedAtMs = updatedAtMs
+    )
+
+    @Test
+    fun ruleJson_roundTripsPolymorphicRules_andClampsDeserializedPaperBotAction() {
+        val original = listOf(
+            TelemetryRule(
+                id = "custom_poly",
+                name = "Polymorphic Rule",
+                enabled = true,
+                timeframeFilter = "15m",
+                cooldownScans = 4,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        NumericCondition(NumericField.STRUCT, NumericOp.GTE, 80.0),
+                        EnumCondition(
+                            field = EnumField.OI_REGIME,
+                            op = EnumOp.CHANGED_FROM_TO,
+                            fromValue = "NEW SHORTS",
+                            value = "SHORT EXIT",
+                            lookbackScans = 1
+                        )
+                    ),
+                    any = listOf(
+                        BooleanCondition(BooleanField.IS_A_PLUS_LONG, BooleanOp.IS, true)
+                    )
+                ),
+                actions = listOf(
+                    AlertAction("Alert Title", "HIGH"),
+                    RecordEventAction("TAG_REC", 8),
+                    TagEventAction("TAG_OUT", 45),
+                    PaperBotAction(side = "long", maxLeverage = 3, stopLossPct = 1.5, takeProfitPct = 3.5)
+                )
+            )
+        )
+
+        val encoded = RuleJson.encodeRules(original)
+        assertTrue(encoded.contains("\"type\":\"numeric\""))
+        assertTrue(encoded.contains("\"type\":\"paper_bot\""))
+
+        val decoded = RuleJson.decodeRules(encoded)
+        assertEquals(original, decoded)
+
+        // Malicious / oversized JSON must still clamp PaperBotAction on deserialization
+        val maliciousJson = """
+            [
+              {
+                "id": "malicious_bot",
+                "name": "Unsafe Bot",
+                "enabled": true,
+                "conditions": {
+                  "all": [
+                    {"type": "boolean", "field": "IS_A_PLUS_LONG", "op": "IS", "value": true}
+                  ]
+                },
+                "actions": [
+                  {
+                    "type": "paper_bot",
+                    "side": " short ",
+                    "maxLeverage": 99,
+                    "stopLossPct": 0.1,
+                    "takeProfitPct": 4.0,
+                    "positionRiskPct": 8.0,
+                    "isolatedMarginOnly": false,
+                    "unknownFutureField": 123
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val clampedRules = RuleJson.decodeRules(maliciousJson)
+        assertEquals(1, clampedRules.size)
+        val bot = clampedRules.first().actions.first() as PaperBotAction
+        assertEquals("SHORT", bot.side)
+        assertEquals(PaperBotAction.MAX_LEVERAGE, bot.maxLeverage)
+        assertEquals(PaperBotAction.MIN_SL_PCT, bot.stopLossPct, 1e-9)
+        assertEquals(PaperBotAction.MAX_POSITION_RISK_PCT, bot.positionRiskPct, 1e-9)
+        assertTrue(bot.isolatedMarginOnly)
+    }
+
+    @Test
+    fun ruleStore_seedsDefaults_persistsMutations_andRecoversFromCorruptJson() {
+        val file = File(tempFolder.root, "telemetry_rules.json")
+        assertFalse(file.exists())
+
+        val store = RuleStore(file)
+        assertTrue(file.exists())
+
+        val seeded = store.rules.value
+        assertEquals(7, seeded.size)
+        assertTrue(seeded.first { it.id == "preset_exhaustion_fade" }.enabled)
+        assertTrue(seeded.first { it.id == "preset_aplus_long_harvester" }.enabled)
+        assertTrue(seeded.first { it.id == "preset_aplus_short_harvester" }.enabled)
+        assertTrue(seeded.first { it.id == "preset_bull_trend_harvester" }.enabled)
+        assertTrue(seeded.first { it.id == "preset_short_trap_harvester" }.enabled)
+        assertFalse(seeded.first { it.id == "preset_oi_squeeze_flip" }.enabled)
+        assertFalse(seeded.first { it.id == "preset_distribution_fade_sniper" }.enabled)
+        assertTrue(seeded.none { it.id == "preset_aplus_harvester" })
+        assertTrue(seeded.all { !RuleStore.isBuiltInRuleId(it.id) })
+
+        // Toggle & upsert persist to disk
+        store.toggleRule("preset_oi_squeeze_flip")
+        val customRule = TelemetryRule(
+            id = "custom_1",
+            name = "Custom Test",
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(NumericField.TRADE, NumericOp.GTE, 75.0))
+            ),
+            actions = listOf(AlertAction("Test"))
+        )
+        store.upsertRule(customRule)
+
+        val reloaded = RuleStore(file)
+        assertEquals(8, reloaded.rules.value.size)
+        assertTrue(reloaded.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
+        assertEquals("Custom Test", reloaded.rules.value.first { it.id == "custom_1" }.name)
+
+        // Any rule (custom or preset) can be deleted, and resetDefaults restores all presets
+        reloaded.deleteRule("custom_1")
+        reloaded.deleteRule("preset_exhaustion_fade")
+        assertEquals(6, reloaded.rules.value.size)
+
+        val afterDelete = RuleStore(file)
+        assertEquals(6, afterDelete.rules.value.size)
+        assertTrue(afterDelete.rules.value.none { it.id == "custom_1" })
+        assertTrue(afterDelete.rules.value.none { it.id == "preset_exhaustion_fade" })
+
+        afterDelete.resetDefaults()
+        assertEquals(7, afterDelete.rules.value.size)
+        assertTrue(afterDelete.rules.value.any { it.id == "preset_exhaustion_fade" })
+        assertFalse(afterDelete.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
+        assertFalse(afterDelete.rules.value.first { it.id == "preset_distribution_fade_sniper" }.enabled)
+
+        // Corrupt file falls back cleanly to defaults
+        file.writeText("{not valid json", Charsets.UTF_8)
+        val recovered = RuleStore(file)
+        assertEquals(7, recovered.rules.value.size)
+    }
+
+    @Test
+    fun ruleEventRecorder_capturesHistory_resolvesOnLivePriceTick_andExportsCsv() {
+        val eventsFile = File(tempFolder.root, "rule_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val rule = RuleStore.defaultPresets().first { it.id == "preset_aplus_long_harvester" }
+        val recordAction = RecordEventAction(tag = "A_PLUS_LONG", includeHistoryScans = 10)
+        val tagAction = TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 30)
+
+        val r1 = sampleRow(symbol = "SOLUSDT", livePrice = 98.5, updatedAtMs = 1_000_000L)
+        val r2 = sampleRow(symbol = "SOLUSDT", livePrice = 100.0, updatedAtMs = 1_060_000L)
+
+        val recorded = recorder.recordSnapshotEvent(
+            rule = rule,
+            action = recordAction,
+            historySnapshots = listOf(r1, r2),
+            matchedConditionsSummary = listOf("A+ Long Signal == true")
+        )
+        assertNotNull(recorded)
+        assertEquals(2, recorded?.historyPoints?.size)
+        assertEquals(98.5, recorded?.historyPoints?.first()?.livePrice ?: 0.0, 1e-9)
+        assertEquals(100.0, recorded?.historyPoints?.last()?.livePrice ?: 0.0, 1e-9)
+
+        val outcome = recorder.registerOutcomeTag(rule, tagAction, r2)
+        assertNotNull(outcome)
+        val targetMs = 1_060_000L + 30 * 60_000L
+        assertEquals(targetMs, outcome?.targetAtMs)
+        assertFalse(outcome?.isResolved ?: true)
+
+        // Before targetAtMs: tick must NOT resolve
+        assertEquals(0, recorder.onLivePriceTick("SOLUSDT", 104.0, nowMs = targetMs - 1L))
+        assertFalse(recorder.trackedOutcomes.value.first().isResolved)
+
+        // Wrong symbol does NOT resolve
+        assertEquals(0, recorder.onLivePriceTick("BTCUSDT", 70_000.0, nowMs = targetMs + 100L))
+
+        // At/after targetAtMs: resolves forward return (+5.0%)
+        val resolvedCount = recorder.onLivePriceTick("SOLUSDT", 105.0, nowMs = targetMs)
+        assertEquals(1, resolvedCount)
+
+        val resolved = recorder.trackedOutcomes.value.first()
+        assertTrue(resolved.isResolved)
+        assertEquals(105.0, resolved.resolvedPrice ?: 0.0, 1e-9)
+        assertEquals(5.0, resolved.forwardReturnPct ?: 0.0, 1e-6)
+
+        // Persisted across reload
+        val reloaded = RuleEventRecorder(eventsFile)
+        assertEquals(1, reloaded.recordedEvents.value.size)
+        assertEquals(1, reloaded.trackedOutcomes.value.size)
+        assertTrue(reloaded.trackedOutcomes.value.first().isResolved)
+        assertNull(reloaded.onLivePriceTick("SOLUSDT", 110.0, nowMs = targetMs + 60_000L).let { if (it == 0) null else it })
+
+        // CSV export contains header, trigger features, entryPrice, resolvedPrice, forwardReturnPct, flowRegime, expectedSide, directionalReturnPct
+        val csv = reloaded.exportOutcomesCsv()
+        val lines = csv.trim().lines()
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].startsWith("id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes,targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct,struct,"))
+        assertTrue(lines[0].endsWith(",confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct"))
+        assertTrue(lines[1].contains("SOLUSDT"))
+        assertTrue(lines[1].contains(",100,105,5.0000,"))
+        assertTrue(lines[1].contains(",84,76,78,24,86,"))
+        assertTrue(lines[1].endsWith(",EXPANSIVE BUYING,LONG,5.0000"))
+    }
+
+    @Test
+    fun ruleEventRecorder_invertsShortEffectiveReturn_populatesFlowRegime_andDeserializesLegacyArchive() {
+        val eventsFile = File(tempFolder.root, "directional_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        // 1) SHORT paper-bot rule (preset_distribution_fade_sniper)
+        val shortSniper = RuleStore.defaultPresets().first { it.id == "preset_distribution_fade_sniper" }
+        val shortRow = sampleRow(symbol = "ETHUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L).let {
+            it.copy(card7 = it.card7.copy(activeRegime = "ASK ABSORPTION"))
+        }
+        val shortOutcome = recorder.registerOutcomeTag(
+            rule = shortSniper,
+            action = TagEventAction(tag = "DIST_FADE_SNIPER", trackOutcomeMinutes = 15),
+            currentRow = shortRow
+        )
+        assertNotNull(shortOutcome)
+        assertEquals("SHORT", shortOutcome?.expectedSide)
+        assertEquals("ASK ABSORPTION", shortOutcome?.flowRegime)
+
+        // Price squeezes +5.69% against the short -> raw forwardReturnPct = +5.69, effectiveReturnPct = -5.69
+        val targetMs = 1_000_000L + 15 * 60_000L
+        assertEquals(1, recorder.onLivePriceTick("ETHUSDT", 105.69, nowMs = targetMs))
+        val resolvedShort = recorder.trackedOutcomes.value.first { it.symbol == "ETHUSDT" }
+        assertEquals(5.69, resolvedShort.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(-5.69, resolvedShort.effectiveReturnPct ?: 0.0, 1e-6)
+
+        // 2) Tag-inferred SHORT (*FADE*), SHORT_TRAP_LONG_HARVEST -> LONG, BULL_TREND_HARVEST -> LONG, A_PLUS_SHORT -> SHORT, and neutral tag (null expectedSide)
+        val fadeRule = RuleStore.defaultPresets().first { it.id == "preset_exhaustion_fade" }
+        val shortTrapRule = RuleStore.defaultPresets().first { it.id == "preset_short_trap_harvester" }
+        val bullTrendRule = RuleStore.defaultPresets().first { it.id == "preset_bull_trend_harvester" }
+        val aPlusShortRule = RuleStore.defaultPresets().first { it.id == "preset_aplus_short_harvester" }
+        val neutralRule = RuleStore.defaultPresets().first { it.id == "preset_oi_squeeze_flip" }
+        val btcRow = sampleRow(symbol = "BTCUSDT", livePrice = 200.0, updatedAtMs = 2_000_000L)
+        val solRow = sampleRow(symbol = "SOLUSDT", livePrice = 100.0, updatedAtMs = 2_000_000L)
+        val avaxRow = sampleRow(symbol = "AVAXUSDT", livePrice = 50.0, updatedAtMs = 2_000_000L)
+        val linkRow = sampleRow(symbol = "LINKUSDT", livePrice = 20.0, updatedAtMs = 2_000_000L)
+        val xrpRow = sampleRow(symbol = "XRPUSDT", livePrice = 100.0, updatedAtMs = 2_000_000L)
+
+        val fadeOutcome = recorder.registerOutcomeTag(fadeRule, TagEventAction("EXHAUSTION_FADE", 10), btcRow)
+        val trapOutcome = recorder.registerOutcomeTag(shortTrapRule, TagEventAction("SHORT_TRAP_LONG_HARVEST", 10), solRow)
+        val bullOutcome = recorder.registerOutcomeTag(bullTrendRule, TagEventAction("BULL_TREND_HARVEST", 10), avaxRow)
+        val aPlusShortOutcome = recorder.registerOutcomeTag(aPlusShortRule, TagEventAction("A_PLUS_SHORT", 10), linkRow)
+        val neutralOutcome = recorder.registerOutcomeTag(neutralRule, TagEventAction("OI_SQUEEZE_FLIP", 10), xrpRow)
+        assertEquals("SHORT", fadeOutcome?.expectedSide)
+        assertEquals("LONG", trapOutcome?.expectedSide)
+        assertEquals("LONG", bullOutcome?.expectedSide)
+        assertEquals("SHORT", aPlusShortOutcome?.expectedSide)
+        assertNull(neutralOutcome?.expectedSide)
+
+        assertEquals(1, recorder.onLivePriceTick("BTCUSDT", 190.0, nowMs = 2_000_000L + 10 * 60_000L))
+        assertEquals(1, recorder.onLivePriceTick("SOLUSDT", 106.0, nowMs = 2_000_000L + 10 * 60_000L))
+        assertEquals(1, recorder.onLivePriceTick("AVAXUSDT", 54.0, nowMs = 2_000_000L + 10 * 60_000L))
+        assertEquals(1, recorder.onLivePriceTick("LINKUSDT", 19.0, nowMs = 2_000_000L + 10 * 60_000L))
+        assertEquals(1, recorder.onLivePriceTick("XRPUSDT", 104.0, nowMs = 2_000_000L + 10 * 60_000L))
+
+        val resolvedFade = recorder.trackedOutcomes.value.first { it.symbol == "BTCUSDT" }
+        assertEquals(-5.0, resolvedFade.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(5.0, resolvedFade.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val resolvedTrap = recorder.trackedOutcomes.value.first { it.symbol == "SOLUSDT" }
+        assertEquals(6.0, resolvedTrap.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(6.0, resolvedTrap.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val resolvedBull = recorder.trackedOutcomes.value.first { it.symbol == "AVAXUSDT" }
+        assertEquals(8.0, resolvedBull.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(8.0, resolvedBull.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val resolvedAPlusShort = recorder.trackedOutcomes.value.first { it.symbol == "LINKUSDT" }
+        assertEquals(-5.0, resolvedAPlusShort.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(5.0, resolvedAPlusShort.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val resolvedNeutral = recorder.trackedOutcomes.value.first { it.symbol == "XRPUSDT" }
+        assertEquals(4.0, resolvedNeutral.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(4.0, resolvedNeutral.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val csvLines = recorder.exportOutcomesCsv().trim().lines()
+        assertEquals(7, csvLines.size)
+        val ethCsvLine = csvLines.first { it.contains("ETHUSDT") }
+        assertTrue(ethCsvLine.contains(",100,105.69,5.6900,"))
+        assertTrue(ethCsvLine.endsWith(",ASK ABSORPTION,SHORT,-5.6900"))
+
+        val solCsvLine = csvLines.first { it.contains("SOLUSDT") }
+        assertTrue(solCsvLine.endsWith(",EXPANSIVE BUYING,LONG,6.0000"))
+
+        val avaxCsvLine = csvLines.first { it.contains("AVAXUSDT") }
+        assertTrue(avaxCsvLine.endsWith(",EXPANSIVE BUYING,LONG,8.0000"))
+
+        val xrpCsvLine = csvLines.first { it.contains("XRPUSDT") }
+        assertTrue(xrpCsvLine.endsWith(",EXPANSIVE BUYING,,4.0000"))
+
+        // 3) Legacy / mislabeled archive repair on loadFromDisk()
+        val legacyJson = """
+            {
+              "recordedEvents": [],
+              "trackedOutcomes": [
+                {
+                  "id": "legacy_neutral",
+                  "ruleId": "preset_oi_squeeze_flip",
+                  "ruleName": "OI Squeeze Flip Alert",
+                  "tag": "OI_SQUEEZE_FLIP",
+                  "symbol": "DOGEUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 1000000,
+                  "entryPrice": 0.2,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 2800000,
+                  "triggerFeatures": {
+                    "timestampMs": 1000000,
+                    "livePrice": 0.2,
+                    "struct": 55,
+                    "tact": 60,
+                    "inv": 58,
+                    "crowd": 30,
+                    "trade": 75,
+                    "oiDeltaPct": 1.1,
+                    "oi20bPct": 2.2,
+                    "effortRatio": 1.4,
+                    "volScale": 1.0,
+                    "change24hPct": 8.0,
+                    "confirmedStage": "EARLY BULL",
+                    "oiRegime": "SHORT EXIT",
+                    "flowRegime": "THIN-ASK DRIFT"
+                  },
+                  "resolvedPrice": 0.21,
+                  "forwardReturnPct": 5.0,
+                  "resolvedAtMs": 2800000,
+                  "isResolved": true
+                },
+                {
+                  "id": "mislabeled_short_trap",
+                  "ruleId": "preset_short_trap_harvester",
+                  "ruleName": "Short Trap Squeeze Harvester",
+                  "tag": "SHORT_TRAP_LONG_HARVEST",
+                  "symbol": "ADAUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 1000000,
+                  "entryPrice": 1.0,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 2800000,
+                  "triggerFeatures": {
+                    "timestampMs": 1000000,
+                    "livePrice": 1.0,
+                    "struct": 72,
+                    "tact": 68,
+                    "inv": 70,
+                    "crowd": 28,
+                    "trade": 76,
+                    "oiDeltaPct": 1.4,
+                    "oi20bPct": 2.1,
+                    "effortRatio": 1.3,
+                    "volScale": 1.0,
+                    "change24hPct": 6.0,
+                    "confirmedStage": "EARLY BULL",
+                    "oiRegime": "SHORT EXIT",
+                    "flowRegime": "SHORT TRAP"
+                  },
+                  "expectedSide": "SHORT",
+                  "resolvedPrice": 1.04,
+                  "forwardReturnPct": 4.0,
+                  "resolvedAtMs": 2800000,
+                  "isResolved": true
+                },
+                {
+                  "id": "missing_bull_trend",
+                  "ruleId": "preset_bull_trend_harvester",
+                  "ruleName": "Clean Bull Trend Harvester",
+                  "tag": "BULL_TREND_HARVEST",
+                  "symbol": "SUIUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 1000000,
+                  "entryPrice": 2.0,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 2800000,
+                  "triggerFeatures": {
+                    "timestampMs": 1000000,
+                    "livePrice": 2.0,
+                    "struct": 78,
+                    "tact": 74,
+                    "inv": 72,
+                    "crowd": 32,
+                    "trade": 82,
+                    "oiDeltaPct": 1.8,
+                    "oi20bPct": 2.5,
+                    "effortRatio": 1.4,
+                    "volScale": 1.0,
+                    "change24hPct": 9.0,
+                    "confirmedStage": "ESTABLISHED BULL",
+                    "oiRegime": "NEW LONGS",
+                    "flowRegime": "EXPANSIVE BUYING"
+                  },
+                  "resolvedPrice": 2.1,
+                  "forwardReturnPct": 5.0,
+                  "resolvedAtMs": 2800000,
+                  "isResolved": true
+                },
+                {
+                  "id": "missing_crowd_exh_fade",
+                  "ruleId": "custom_exh_fade",
+                  "ruleName": "Crowd Exhaustion",
+                  "tag": "CROWD_EXH_FADE",
+                  "symbol": "PEPEUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 1000000,
+                  "entryPrice": 100.0,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 2800000,
+                  "triggerFeatures": {
+                    "timestampMs": 1000000,
+                    "livePrice": 100.0,
+                    "struct": 25,
+                    "tact": 30,
+                    "inv": 35,
+                    "crowd": 68,
+                    "trade": 45,
+                    "oiDeltaPct": -0.9,
+                    "oi20bPct": -1.4,
+                    "effortRatio": 1.2,
+                    "volScale": 1.0,
+                    "change24hPct": 24.0,
+                    "confirmedStage": "BULL EXHAUSTION",
+                    "oiRegime": "LONG EXIT",
+                    "flowRegime": "ASK ABSORPTION"
+                  },
+                  "resolvedPrice": 94.0,
+                  "forwardReturnPct": -6.0,
+                  "resolvedAtMs": 2800000,
+                  "isResolved": true
+                }
+              ]
+            }
+        """.trimIndent()
+        val legacyFile = File(tempFolder.root, "legacy_events.json")
+        legacyFile.writeText(legacyJson, Charsets.UTF_8)
+        val legacyRecorder = RuleEventRecorder(legacyFile)
+
+        val neutralLegacy: TrackedOutcomeEvent = legacyRecorder.trackedOutcomes.value.first { it.id == "legacy_neutral" }
+        assertNull(neutralLegacy.expectedSide)
+        assertEquals("", neutralLegacy.flowRegime)
+        assertEquals(5.0, neutralLegacy.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val repairedTrap = legacyRecorder.trackedOutcomes.value.first { it.id == "mislabeled_short_trap" }
+        assertEquals("LONG", repairedTrap.expectedSide)
+        assertEquals(4.0, repairedTrap.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val repairedBull = legacyRecorder.trackedOutcomes.value.first { it.id == "missing_bull_trend" }
+        assertEquals("LONG", repairedBull.expectedSide)
+        assertEquals(5.0, repairedBull.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val repairedFade = legacyRecorder.trackedOutcomes.value.first { it.id == "missing_crowd_exh_fade" }
+        assertEquals("SHORT", repairedFade.expectedSide)
+        assertEquals(6.0, repairedFade.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val legacyCsvLines = legacyRecorder.exportOutcomesCsv().trim().lines()
+        assertTrue(legacyCsvLines.first { it.contains("DOGEUSDT") }.endsWith(",THIN-ASK DRIFT,,5.0000"))
+        assertTrue(legacyCsvLines.first { it.contains("ADAUSDT") }.endsWith(",SHORT TRAP,LONG,4.0000"))
+        assertTrue(legacyCsvLines.first { it.contains("SUIUSDT") }.endsWith(",EXPANSIVE BUYING,LONG,5.0000"))
+        assertTrue(legacyCsvLines.first { it.contains("PEPEUSDT") }.endsWith(",ASK ABSORPTION,SHORT,6.0000"))
+    }
+
+    @Test
+    fun ruleEventRecorder_capsTrackedOutcomesAt2500AndPreservesAllInCsvAndReload() {
+        assertEquals(2500, RuleEventRecorder.MAX_TRACKED_OUTCOMES)
+        val eventsFile = File(tempFolder.root, "cap_2500_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val rule = RuleStore.defaultPresets().first { it.id == "preset_aplus_long_harvester" }
+        val tagAction = TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 30)
+        val totalInserted = RuleEventRecorder.MAX_TRACKED_OUTCOMES + 15
+
+        for (i in 1..totalInserted) {
+            val row = sampleRow(
+                symbol = "SYM${i}USDT",
+                livePrice = 100.0 + i,
+                updatedAtMs = 1_000_000L + i * 1_000L
+            )
+            recorder.registerOutcomeTag(rule, tagAction, row)
+        }
+
+        val current = recorder.trackedOutcomes.value
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES, current.size)
+        // Newest inserted rows are kept at head; oldest 15 are evicted
+        assertEquals("SYM${totalInserted}USDT", current.first().symbol)
+        assertEquals("SYM16USDT", current.last().symbol)
+
+        // CSV exports all 2500 rows + header line
+        val csvLines = recorder.exportOutcomesCsv().trim().lines()
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES + 1, csvLines.size)
+
+        // Reload preserves all 2500 rows
+        val reloaded = RuleEventRecorder(eventsFile)
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES, reloaded.trackedOutcomes.value.size)
+        assertEquals(1000, RuleEventRecorder.MAX_RECORDED_EVENTS)
+    }
+
+    @Test
+    fun paperBotAction_backwardCompatibleDeserialization_andNewBooleanFieldsRoundTrip() {
+        // Legacy JSON without new invalidation fields deserializes with defaults
+        val legacyRuleJson = """
+            [
+              {
+                "id": "legacy_bot_rule",
+                "name": "Legacy Bot Rule",
+                "enabled": true,
+                "conditions": {
+                  "all": [{"type": "boolean", "field": "IS_DEAD_MARKET", "op": "IS", "value": false}]
+                },
+                "actions": [
+                  {
+                    "type": "paper_bot",
+                    "side": "SHORT",
+                    "maxLeverage": 3,
+                    "stopLossPct": 2.0,
+                    "takeProfitPct": 3.0,
+                    "positionRiskPct": 1.0,
+                    "isolatedMarginOnly": true
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val legacyRule = RuleJson.decodeRules(legacyRuleJson).single()
+        val legacyBot = legacyRule.actions.single() as PaperBotAction
+        assertTrue(legacyBot.exitOnContradictoryFlags)
+        assertNull(legacyBot.exitConditions)
+        assertEquals(50, legacyBot.invalidationThreshold)
+        assertEquals(2, legacyBot.invalidationConfirmationScans)
+        assertEquals(2, legacyBot.maxDcaEntries)
+        assertEquals(0.8, legacyBot.minDcaStepPct, 1e-9)
+        assertEquals(0.5, legacyBot.dcaRiskPct, 1e-9)
+
+        // New invalidation & DCA fields + IS_LEVERAGED_STANDOFF / HAS_SQUEEZE_RISK round-trip intact
+        val exitConds = ConditionGroup(
+            any = listOf(
+                BooleanCondition(BooleanField.IS_LEVERAGED_STANDOFF, BooleanOp.IS, true),
+                BooleanCondition(BooleanField.HAS_SQUEEZE_RISK, BooleanOp.IS, true)
+            )
+        )
+        val modernRule = TelemetryRule(
+            id = "modern_bot_rule",
+            name = "Modern Bot Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 4,
+                    stopLossPct = 1.5,
+                    takeProfitPct = 4.0,
+                    positionRiskPct = 0.75,
+                    exitOnContradictoryFlags = false,
+                    exitConditions = exitConds,
+                    invalidationThreshold = 75,
+                    invalidationConfirmationScans = 3,
+                    maxDcaEntries = 3,
+                    minDcaStepPct = 1.25,
+                    dcaRiskPct = 0.4
+                )
+            )
+        )
+        val encoded = RuleJson.encodeRules(listOf(modernRule))
+        val decoded = RuleJson.decodeRules(encoded).single()
+        val decodedBot = decoded.actions.single() as PaperBotAction
+        assertFalse(decodedBot.exitOnContradictoryFlags)
+        assertEquals(exitConds, decodedBot.exitConditions)
+        assertEquals(75, decodedBot.invalidationThreshold)
+        assertEquals(3, decodedBot.invalidationConfirmationScans)
+        assertEquals(3, decodedBot.maxDcaEntries)
+        assertEquals(1.25, decodedBot.minDcaStepPct, 1e-9)
+        assertEquals(0.4, decodedBot.dcaRiskPct, 1e-9)
+        assertEquals(modernRule, decoded)
+
+        // Clamping checks for out-of-range DCA fields
+        val clampedBot = PaperBotAction(
+            side = "LONG",
+            maxDcaEntries = 9,
+            minDcaStepPct = 25.0,
+            dcaRiskPct = 5.0
+        )
+        assertEquals(4, clampedBot.maxDcaEntries)
+        assertEquals(10.0, clampedBot.minDcaStepPct, 1e-9)
+        assertEquals(1.0, clampedBot.dcaRiskPct, 1e-9)
+
+        val lowerClampedBot = PaperBotAction(
+            side = "LONG",
+            maxDcaEntries = 0,
+            minDcaStepPct = 0.01,
+            dcaRiskPct = 0.01
+        )
+        assertEquals(1, lowerClampedBot.maxDcaEntries)
+        assertEquals(0.1, lowerClampedBot.minDcaStepPct, 1e-9)
+        assertEquals(0.1, lowerClampedBot.dcaRiskPct, 1e-9)
+
+        val standoffRow = sampleRow().let { base ->
+            base.copy(
+                card8 = base.card8.copy(isLeveragedStandoff = true),
+                warningFlags = listOf(WarningFlag.SQUEEZE_RISK)
+            )
+        }
+        assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.IS_LEVERAGED_STANDOFF))
+        assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.HAS_SQUEEZE_RISK))
+    }
+}
